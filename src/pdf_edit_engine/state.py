@@ -221,7 +221,7 @@ class GraphicsStateTracker:
             value: TJ positioning value in thousandths of a text space unit.
                    Negative values move right (tighten), positive move left.
         """
-        tx = -value / 1000.0 * self._font_size
+        tx = -value / 1000.0 * self._font_size * self._horiz_scaling
         a, b, c, d, e, f = self._text_matrix
         self._text_matrix = (a, b, c, d, tx * a + e, tx * b + f)
 
@@ -272,7 +272,43 @@ class GraphicsStateTracker:
             leading_authoritative=self._leading_active,
         )
 
+    def text_to_page(self) -> tuple[float, float, float, float]:
+        """Linear part of the text matrix and the page matrix together.
+
+        The text matrix alone says nothing about how text looks: Chrome flips
+        and scales the page and flips the text back, so its ``Tm`` reads
+        ``1 0 0 -1`` on lines that are upright and three quarters the size.
+        Only the product of the two gives the direction and size on the page.
+        """
+        a, b, c, d, _, _ = _mat_mult(self._text_matrix, self._ctm)
+        return (a, b, c, d)
+
+    def line_origin(self) -> tuple[float, float]:
+        """Start of the current text line on the page, which ``Td`` moves from."""
+        _, _, _, _, e, f = _mat_mult(self._text_line_matrix, self._ctm)
+        return (e, f)
+
     # ── Properties ──────────────────────────────────────────────────────
+
+    @property
+    def text_matrix(self) -> tuple[float, float, float, float, float, float]:
+        """Current text matrix (``Tm`` plus the advance of what was shown)."""
+        return self._text_matrix
+
+    @property
+    def char_spacing(self) -> float:
+        """Extra space after every glyph (``Tc``), in unscaled text units."""
+        return self._char_spacing
+
+    @property
+    def word_spacing(self) -> float:
+        """Extra space after every space character (``Tw``), in unscaled text units."""
+        return self._word_spacing
+
+    @property
+    def horizontal_scaling(self) -> float:
+        """Horizontal scaling as a factor (``Tz`` / 100)."""
+        return self._horiz_scaling
 
     @property
     def ctm(self) -> tuple[float, ...]:

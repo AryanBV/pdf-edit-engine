@@ -12,11 +12,38 @@ import pikepdf
 
 logger = logging.getLogger(__name__)
 
+# Used only when no width is known at all: a simple font that has no ``/Widths``
+# and is not one of the standard 14, or a font that cannot be read.
 DEFAULT_WIDTH: float = 600.0
 
+# ISO 32000-1 table 117: the width of a CID that ``/W`` does not list, when the
+# CIDFont has no ``/DW`` either.
+CID_DEFAULT_WIDTH: float = 1000.0
 
-def parse_cid_widths(cid_font: pikepdf.Dictionary) -> dict[int, float]:
-    """Parse a CIDFont /W array into a CID -> width mapping.
+
+class GlyphWidths(dict[int, float]):
+    """Widths a font lists, plus the width it gives to every code it does not list.
+
+    Chrome (Skia/PDF) leaves each glyph whose width equals ``/DW`` out of
+    ``/W``, so in its files a code missing from the table is ordinary and its
+    width is known. Look widths up with :meth:`width_of`, never with a default
+    of your own.
+
+    Attributes:
+        default: Width in font units of a code that is not in the table.
+    """
+
+    def __init__(self, default: float = DEFAULT_WIDTH) -> None:
+        super().__init__()
+        self.default = default
+
+    def width_of(self, char_code: int) -> float:
+        """Return the width of ``char_code`` in font units."""
+        return self.get(char_code, self.default)
+
+
+def parse_cid_widths(cid_font: pikepdf.Dictionary) -> GlyphWidths:
+    """Parse a CIDFont's /W array and /DW into a CID -> width table.
 
     The /W array uses two formats:
     - [cid_start [w1 w2 ...]] — consecutive widths starting at cid_start
@@ -26,9 +53,10 @@ def parse_cid_widths(cid_font: pikepdf.Dictionary) -> dict[int, float]:
         cid_font: The CIDFont dictionary (DescendantFonts[0]).
 
     Returns:
-        Dict mapping CID integers to widths in font units.
+        Table mapping CID integers to widths in font units.
     """
-    widths: dict[int, float] = {}
+    dw = cid_font.get("/DW")
+    widths = GlyphWidths(float(dw) if dw is not None else CID_DEFAULT_WIDTH)
     if "/W" not in cid_font:
         return widths
     w_array: pikepdf.Array = cid_font["/W"]  # type: ignore[assignment]
@@ -57,23 +85,64 @@ def parse_cid_widths(cid_font: pikepdf.Dictionary) -> dict[int, float]:
     return widths
 
 
-def parse_simple_widths(font_dict: pikepdf.Dictionary) -> dict[int, float]:
-    """Parse a simple font /Widths array into a char_code -> width mapping.
+def parse_simple_widths(font_dict: pikepdf.Dictionary) -> GlyphWidths:
+    """Parse a simple font /Widths array into a char_code -> width table.
 
     Args:
         font_dict: The font dictionary.
 
     Returns:
-        Dict mapping character codes to widths in font units.
+        Table mapping character codes to widths in font units. A code outside
+        ``/Widths`` gets the descriptor's ``/MissingWidth`` when there is one.
+        A standard font may come without ``/Widths``: every reader has its
+        metrics, and so do we.
     """
-    widths: dict[int, float] = {}
     if "/Widths" not in font_dict:
-        return widths
+        return _standard_widths(font_dict)
+    widths = GlyphWidths()
+    descriptor = font_dict.get("/FontDescriptor")
+    if isinstance(descriptor, pikepdf.Dictionary) and "/MissingWidth" in descriptor:
+        widths.default = float(descriptor["/MissingWidth"])
     first_char_obj = font_dict.get("/FirstChar")
     first_char = int(first_char_obj) if first_char_obj is not None else 0
     w_arr: pikepdf.Array = font_dict["/Widths"]  # type: ignore[assignment]
     for i in range(len(w_arr)):
         widths[first_char + i] = float(w_arr[i])
+    return widths
+
+
+def _standard_widths(font_dict: pikepdf.Dictionary) -> GlyphWidths:
+    """Widths of one of the standard 14 fonts, from the metrics pdfminer ships."""
+    from pdfminer.encodingdb import EncodingDB, name2unicode
+    from pdfminer.fontmetrics import FONT_METRICS
+
+    widths = GlyphWidths()
+    name = str(font_dict.get("/BaseFont", "")).lstrip("/")
+    if name not in FONT_METRICS or name in ("Symbol", "ZapfDingbats"):
+        return widths  # the two symbol fonts have an encoding of their own
+    by_letter = FONT_METRICS[name][1]
+    encoding = font_dict.get("/Encoding")
+    base = "StandardEncoding"
+    differences: list[object] = []
+    if isinstance(encoding, pikepdf.Name):
+        base = str(encoding).lstrip("/")
+    elif isinstance(encoding, pikepdf.Dictionary):
+        base = str(encoding.get("/BaseEncoding", "/StandardEncoding")).lstrip("/")
+        differences = list(encoding.get("/Differences", []))
+    letters = dict(EncodingDB.get_encoding(base))
+    code = 0
+    for item in differences:
+        if isinstance(item, pikepdf.Name):
+            try:
+                letters[code] = name2unicode(str(item).lstrip("/"))
+            except (KeyError, ValueError):
+                letters.pop(code, None)
+            code += 1
+        else:
+            code = int(item)  # type: ignore[call-overload]
+    for code, letter in letters.items():
+        if letter in by_letter:
+            widths[code] = float(by_letter[letter])
     return widths
 
 
@@ -118,7 +187,7 @@ class GlyphWidthCache:
     """
 
     def __init__(self) -> None:
-        self._cache: dict[tuple[int, int, str], dict[int, float]] = {}
+        self._cache: dict[tuple[int, int, str], GlyphWidths] = {}
 
     def clear(self) -> None:
         """Discard all cached width tables."""
@@ -158,7 +227,8 @@ class GlyphWidthCache:
             char_code: The character/CID code.
 
         Returns:
-            Width in font units. Defaults to 600 if lookup fails.
+            Width in font units: the listed one, else the font's own default
+            (``/DW``, ``/MissingWidth``), else 600 when the font cannot be read.
         """
         font_obj = self._resolve_font_obj(page, font_name)
         if font_obj is None:
@@ -166,7 +236,7 @@ class GlyphWidthCache:
         key = width_cache_key(font_obj, font_name)
         if key not in self._cache:
             self._cache[key] = self._parse_widths(font_obj, font_name)
-        return self._cache[key].get(char_code, DEFAULT_WIDTH)
+        return self._cache[key].width_of(char_code)
 
     def _resolve_font_obj(
         self,
@@ -185,7 +255,7 @@ class GlyphWidthCache:
         self,
         font_obj: pikepdf.Object,
         font_name: str,
-    ) -> dict[int, float]:
+    ) -> GlyphWidths:
         font_dict = pikepdf.Dictionary(font_obj)  # type: ignore[arg-type]
         subtype_obj = font_dict.get("/Subtype")
         subtype = str(subtype_obj) if subtype_obj is not None else ""
@@ -198,6 +268,6 @@ class GlyphWidthCache:
                 )
             except (KeyError, IndexError):
                 logger.warning("Cannot parse /W for CIDFont %s", font_name)
-                return {}
+                return GlyphWidths()
         else:
             return parse_simple_widths(font_dict)

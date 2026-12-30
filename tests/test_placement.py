@@ -1,0 +1,879 @@
+"""Where the words land after an edit.
+
+Every position here is measured with pdfminer.six, never with the engine's own
+locator: the faults these tests pin down were faults in the engine's measuring,
+so its own numbers looked fine while the page looked wrong.
+
+``fixtures/chrome_order.pdf`` is a real page printed by Chrome 153 (Skia/PDF),
+set in Bitstream Vera, which may be embedded and redistributed.
+"""
+
+from __future__ import annotations
+
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pikepdf
+import pytest
+from pdfminer.high_level import extract_pages
+from pdfminer.layout import LTChar
+
+from pdf_edit_engine import Edit, batch_replace, find, replace, replace_all
+
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+
+from corpus_builders.placed_text import (  # noqa: E402
+    build_placed_text_pdf,
+    show,
+    show_per_glyph,
+)
+
+if TYPE_CHECKING:
+    from corpus_builders._truetype_assembler import EmbeddedFont
+
+CHROME = Path(__file__).parent / "fixtures" / "chrome_order.pdf"
+TOLERANCE = 0.05  # points: a twentieth of what an eye can see on paper
+
+
+@dataclass(frozen=True)
+class Glyph:
+    text: str
+    x0: float
+    x1: float
+    y: float
+    font: str
+
+
+def glyphs(path: Path | str) -> list[Glyph]:
+    """Every glyph on page 1 as pdfminer places it, in reading order."""
+    found: list[Glyph] = []
+
+    def walk(item: object) -> None:
+        if isinstance(item, LTChar):
+            found.append(Glyph(item.get_text(), item.x0, item.x1, item.matrix[5], item.fontname))
+        elif hasattr(item, "__iter__"):
+            for child in item:
+                walk(child)
+
+    for page in extract_pages(str(path), page_numbers=[0], laparams=None):
+        walk(page)
+    return sorted(found, key=lambda g: (-round(g.y, 1), g.x0))
+
+
+def line_of(path: Path | str, word: str) -> list[Glyph]:
+    """The glyphs of the line that contains ``word``."""
+    by_y: dict[float, list[Glyph]] = {}
+    for g in glyphs(path):
+        by_y.setdefault(round(g.y, 1), []).append(g)
+    for line in by_y.values():
+        if word in "".join(g.text for g in line):
+            return line
+    raise AssertionError(f"{word!r} is on no line: {[text(v) for v in by_y.values()]}")
+
+
+def text(line: list[Glyph]) -> str:
+    return "".join(g.text for g in line)
+
+
+def span(line: list[Glyph], word: str) -> tuple[float, float]:
+    """Left and right edge of ``word`` on ``line``."""
+    at = text(line).index(word)
+    return line[at].x0, line[at + len(word) - 1].x1
+
+
+def assert_flows(line: list[Glyph]) -> None:
+    """Each glyph starts where the one before it ends: no squeeze, gap or overlap."""
+    for left, right in zip(line, line[1:], strict=False):
+        assert right.x0 == pytest.approx(left.x1, abs=TOLERANCE), (
+            f"{left.text!r} ends at {left.x1:.2f}, {right.text!r} starts at {right.x0:.2f} "
+            f"in {text(line)!r}"
+        )
+
+
+def widths(line: list[Glyph]) -> dict[tuple[str, str], float]:
+    return {(g.font, g.text): g.x1 - g.x0 for g in line}
+
+
+def assert_only_the_word_changed(before: Path | str, after: Path | str, old: str, new: str) -> None:
+    """The words in front stay, those behind move by exactly the change in width.
+
+    Producers kern (Chrome sets "Pa" closer than the two widths add up to), so
+    a kept line is compared with itself, letter by letter, not with a sum of widths.
+    """
+    was, now = line_of(before, old), line_of(after, new)
+    assert text(now) == text(was).replace(old, new, 1)
+    at = text(was).index(old)
+    behind_was, behind_now = was[at + len(old) :], now[at + len(new) :]
+    for a, b in zip(was[:at], now[:at], strict=True):
+        assert b.x0 == pytest.approx(a.x0, abs=TOLERANCE)
+    word_was, word_now = span(was, old), span(now, new)
+    assert word_now[0] == pytest.approx(word_was[0], abs=TOLERANCE)
+    assert_flows(now[at : at + len(new)])
+    grown = word_now[1] - word_was[1]
+    for a, b in zip(behind_was, behind_now, strict=True):
+        assert b.x0 == pytest.approx(a.x0 + grown, abs=TOLERANCE), (a.text, text(now))
+    unchanged_except(before, after, old)
+
+
+def assert_natural(before: Path | str, after: Path | str, word: str) -> None:
+    """Letters in ``word`` are as wide as the same letters in the untouched file."""
+    normal = widths(glyphs(before))
+    line = line_of(after, word)
+    at = text(line).index(word)
+    for g in line[at : at + len(word)]:
+        usual = normal.get((g.font, g.text))
+        if usual is not None:
+            assert g.x1 - g.x0 == pytest.approx(usual, abs=TOLERANCE), (
+                f"{g.text!r} in {word!r} is {g.x1 - g.x0:.2f} wide, normally {usual:.2f}"
+            )
+
+
+def unchanged_except(before: Path | str, after: Path | str, word_before: str) -> None:
+    """Every line but the edited one is exactly where it was."""
+    edited_y = round(line_of(before, word_before)[0].y, 1)
+    old = [g for g in glyphs(before) if round(g.y, 1) != edited_y]
+    new = [g for g in glyphs(after) if round(g.y, 1) != edited_y]
+    assert text(old) == text(new)
+    for a, b in zip(old, new, strict=True):
+        assert (b.x0, b.y) == pytest.approx((a.x0, a.y), abs=TOLERANCE)
+
+
+def edit(source: Path, out: Path, old: str, new: str, **options: bool) -> list[str]:
+    """Replace the first ``old``; returns the kinds of loss the engine reports."""
+    result = replace(str(source), find(str(source), old)[0], new, str(out), **options)
+    assert result.success, result
+    return [d.kind for d in result.fidelity_report.degradations]
+
+
+@pytest.fixture
+def out(tmp_path: Path) -> Path:
+    return tmp_path / "out.pdf"
+
+
+# ── Measuring ─────────────────────────────────────────────────────────
+
+
+def test_the_engine_measures_chrome_glyphs_like_pdfminer_does() -> None:
+    """Position and width of every glyph, on a page Chrome scales and flips."""
+    from pdf_edit_engine.locator import _build_index
+
+    with pikepdf.open(CHROME) as pdf:
+        ours = [c for e in _build_index(pdf.pages[0], 0) for c in e.characters or []]
+    ours.sort(key=lambda c: (-round(c.page_y, 1), c.page_x))
+    theirs = glyphs(CHROME)
+    assert "".join(c.unicode_char for c in ours) == text(theirs)
+    for a, b in zip(ours, theirs, strict=True):
+        assert a.page_x == pytest.approx(b.x0, abs=TOLERANCE)
+        assert a.page_x + a.width == pytest.approx(b.x1, abs=TOLERANCE), a.unicode_char
+
+
+def test_the_bounding_box_of_a_match_ends_where_the_word_ends() -> None:
+    box = find(str(CHROME), "30 days")[0].bounding_box
+    left, right = span(line_of(CHROME, "30 days"), "30 days")
+    assert (box[0], box[2]) == pytest.approx((left, right), abs=TOLERANCE)
+
+
+@pytest.mark.parametrize("encoding", ["/WinAnsiEncoding", None, "differences"])
+def test_the_standard_fonts_have_their_true_widths(tmp_path: Path, encoding: str | None) -> None:
+    """They may come without /Widths, and reportlab writes them that way."""
+    from pdf_edit_engine.locator import _build_index
+
+    font = pikepdf.Dictionary(
+        Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name("/Times-Bold")
+    )
+    if encoding == "differences":
+        font.Encoding = pikepdf.Dictionary(
+            Type=pikepdf.Name.Encoding,
+            BaseEncoding=pikepdf.Name.WinAnsiEncoding,
+            Differences=[105, pikepdf.Name("/W")],  # the code of "i" shows a W
+        )
+    elif encoding:
+        font.Encoding = pikepdf.Name(encoding)
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(400, 200))
+    page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font))
+    page.Contents = pdf.make_stream(b"BT /F1 12 Tf 40 100 Td (William Miller, 12%) Tj ET")
+    source = tmp_path / "in.pdf"
+    pdf.save(source)
+    ours = [c for e in _build_index(pdf.pages[0], 0) for c in e.characters or []]
+    for a, b in zip(ours, glyphs(source), strict=True):
+        assert (a.page_x, a.page_x + a.width) == pytest.approx((b.x0, b.x1), abs=TOLERANCE)
+
+
+# ── A page printed by Chrome ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize("reflow", [True, False])
+@pytest.mark.parametrize("new", ["33 days", "13 days", "120 days", "0 days", "three hundred days"])
+def test_chrome_new_words_keep_their_width_and_the_line_closes_up(
+    out: Path, new: str, reflow: bool
+) -> None:
+    kinds = edit(CHROME, out, "30 days", new, reflow=reflow)
+    assert text(line_of(out, new)) == f"Payment is due within {new} of delivery."
+    assert_natural(CHROME, out, new)
+    assert_only_the_word_changed(CHROME, out, "30 days", new)
+    assert kinds == []
+
+
+def test_chrome_text_in_the_next_block_moves_too(out: Path) -> None:
+    """The bold sum and the words after it are three separate BT/ET blocks."""
+    edit(CHROME, out, "4,500 rupees", "500 rupees")
+    assert text(line_of(out, "500 rupees")) == "The total is 500 rupees for this order."
+    assert_only_the_word_changed(CHROME, out, "4,500 rupees", "500 rupees")
+    edit(CHROME, out, "total", "total order")
+    assert_only_the_word_changed(CHROME, out, "total", "total order")
+
+
+def test_chrome_table_cells_stay_in_their_columns(out: Path) -> None:
+    before = line_of(CHROME, "Kochi")
+    edit(CHROME, out, "Cups", "Cups and boxes")
+    after = line_of(out, "Cups and boxes")
+    assert_natural(CHROME, out, "Cups and boxes")
+    for cell in ("Kochi", "120"):
+        assert span(after, cell) == pytest.approx(span(before, cell), abs=TOLERANCE)
+
+
+def test_chrome_a_word_too_long_for_its_cell_stops_before_the_border(out: Path) -> None:
+    """The one case where a squeeze is right: nowhere to go. It is reported."""
+    before = line_of(CHROME, "Kochi")
+    long = "the workshop at the port on Monday"
+    kinds = edit(CHROME, out, "Kochi", long)
+    after = line_of(out, long)
+    border = 382 * 0.75  # the rule between the second and the third column
+    assert span(after, long)[0] == pytest.approx(span(before, "Kochi")[0], abs=TOLERANCE)
+    assert border - 8 < span(after, long)[1] < border
+    assert span(after, "120") == pytest.approx(span(before, "120"), abs=TOLERANCE)
+    assert "kerning_compressed" in kinds
+
+
+def _underline_and_link(path: Path) -> tuple[tuple[float, float], tuple[float, float]]:
+    """x-range of the blue underline and of the clickable area."""
+    with pikepdf.open(path) as pdf:
+        page = pdf.pages[0]
+        rules = [
+            [float(v) for v in operands]
+            for operands, operator in pikepdf.parse_content_stream(page)
+            if str(operator) == "re" and float(operands[1]) == 135
+        ]
+        rect = [float(v) for v in page.Annots[0].Rect]
+    assert len(rules) == 1
+    return (rules[0][0] * 0.75, (rules[0][0] + rules[0][2]) * 0.75), (rect[0], rect[2])
+
+
+def test_chrome_a_link_after_the_edit_moves_with_its_underline(out: Path) -> None:
+    kinds = edit(CHROME, out, "Write", "Write on Monday")
+    assert_only_the_word_changed(CHROME, out, "Write", "Write on Monday")
+    word = span(line_of(out, "Write on Monday"), "orders@example.com")
+    underline, area = _underline_and_link(out)
+    assert underline == pytest.approx(word, abs=1.0)
+    assert area == pytest.approx(word, abs=1.0)
+    assert kinds == []
+
+
+def test_chrome_the_underline_of_an_edited_link_fits_the_new_word(out: Path) -> None:
+    old, new = "orders@example.com", "orders.and.boxes@example.com"
+    edit(CHROME, out, old, new)
+    assert_only_the_word_changed(CHROME, out, old, new)
+    word = span(line_of(out, new), new)
+    underline, area = _underline_and_link(out)
+    assert underline == pytest.approx(word, abs=1.0)
+    assert area == pytest.approx(word, abs=1.0)
+
+
+# ── Other ways of writing the same line ───────────────────────────────
+
+SENTENCE = "Payment is due within 30 days of delivery."
+
+
+def _one_operator(font: EmbeddedFont) -> str:
+    return f"BT /F1 12 Tf 1 0 0 1 40 100 Tm {show(font, SENTENCE)} ET"
+
+
+def _chrome_shape(font: EmbeddedFont) -> str:
+    return (
+        "0.24 0 0 -0.24 0 200 cm q 3.125 0 0 3.125 0 0 cm "
+        f"BT /F1 16 Tf 1 0 0 -1 53.3333 133.3333 Tm {show_per_glyph(font, SENTENCE, 16)} ET Q"
+    )
+
+
+def _scaled_page(font: EmbeddedFont) -> str:
+    return f"q 0.1 0 0 0.1 0 0 cm BT /F1 120 Tf 1 0 0 1 400 1000 Tm {show(font, SENTENCE)} ET Q"
+
+
+def _scaled_matrix(font: EmbeddedFont) -> str:
+    return f"BT /F1 1 Tf 12 0 0 12 40 100 Tm {show(font, SENTENCE)} ET"
+
+
+def _words_by_td(font: EmbeddedFont) -> str:
+    ops = ["BT /F1 12 Tf 1 0 0 1 40 100 Tm"]
+    words = [w + " " for w in SENTENCE.split()]
+    for i, word in enumerate(words):
+        if i:
+            ops.append(f"{font.advance(words[i - 1], 12):.4f} 0 Td")
+        ops.append(show(font, word))
+    return " ".join([*ops, "ET"])
+
+
+def _words_by_tm(font: EmbeddedFont) -> str:
+    ops, x = ["BT /F1 12 Tf"], 40.0
+    for word in (w + " " for w in SENTENCE.split()):
+        ops.append(f"1 0 0 1 {x:.4f} 100 Tm {show(font, word)}")
+        x += font.advance(word, 12)
+    return " ".join([*ops, "ET"])
+
+
+def _words_following_the_cursor(font: EmbeddedFont) -> str:
+    words = " ".join(show(font, w + " ") for w in SENTENCE.split())
+    return f"BT /F1 12 Tf 1 0 0 1 40 100 Tm {words} ET"
+
+
+def _kerned_array(font: EmbeddedFont) -> str:
+    parts = " 0 ".join(f"<{font.encode(w + ' ')}>" for w in SENTENCE.split())
+    return f"BT /F1 12 Tf 1 0 0 1 40 100 Tm [{parts}] TJ ET"
+
+
+def _next_line_operator(font: EmbeddedFont) -> str:
+    text_ops = f"{show(font, 'Dear Anna,')} <{font.encode(SENTENCE)}> '"
+    return f"BT /F1 12 Tf 20 TL 1 0 0 1 40 120 Tm {text_ops} ET"
+
+
+def _next_line_operator_with_spacing(font: EmbeddedFont) -> str:
+    text_ops = f'{show(font, "Dear Anna,")} 0 0 <{font.encode(SENTENCE)}> "'
+    return f"BT /F1 12 Tf 20 TL 1 0 0 1 40 120 Tm {text_ops} ET"
+
+
+SHAPES = [
+    _one_operator,
+    _chrome_shape,
+    _scaled_page,
+    _scaled_matrix,
+    _words_by_td,
+    _words_by_tm,
+    _words_following_the_cursor,
+    _kerned_array,
+    _next_line_operator,
+    _next_line_operator_with_spacing,
+]
+
+
+@pytest.mark.parametrize("new", ["45 days", "5 days", "120 days", "WW MMMM"])
+@pytest.mark.parametrize("shape", SHAPES, ids=lambda f: f.__name__.strip("_"))
+def test_every_way_of_writing_a_line_gives_the_same_line(
+    tmp_path: Path, out: Path, shape: object, new: str
+) -> None:
+    """The page after the edit is the page the producer would have written."""
+    source = tmp_path / "in.pdf"
+    font = build_placed_text_pdf(source, shape, default_width="5")  # type: ignore[arg-type]
+    before = text(glyphs(source))
+    kinds = edit(source, out, "30 days", new, reflow=False)
+    wanted = SENTENCE.replace("30 days", new)
+    line = line_of(out, new)
+    assert text(line).rstrip() == wanted
+    assert text(glyphs(out)).rstrip() == before.rstrip().replace("30 days", new)
+    x = 40.0
+    for g in line[: len(wanted)]:
+        assert g.x0 == pytest.approx(x, abs=TOLERANCE), (g.text, text(line))
+        assert g.y == pytest.approx(100.0, abs=TOLERANCE)
+        x += font.advance(g.text, 12)
+    assert kinds == []
+
+
+def _table_row(font: EmbeddedFont) -> str:
+    return (
+        f"BT /F1 12 Tf 1 0 0 1 40 100 Tm {show(font, 'Cups')} "
+        f"120 0 Td {show(font, 'Kochi')} 120 0 Td {show(font, '120')} "
+        f"-240 -20 Td {show(font, 'Plates')} ET"
+    )
+
+
+def _table_row_in_one_array(font: EmbeddedFont) -> str:
+    def gap(word: str) -> float:
+        return -(120 - font.advance(word, 12)) / 12 * 1000
+
+    cells = (
+        f"<{font.encode('Cups')}> {gap('Cups'):.3f} "
+        f"<{font.encode('Kochi')}> {gap('Kochi'):.3f} <{font.encode('120')}>"
+    )
+    return f"BT /F1 12 Tf 1 0 0 1 40 100 Tm [{cells}] TJ 0 -20 Td {show(font, 'Plates')} ET"
+
+
+@pytest.mark.parametrize("new", ["Cup", "Large cups", "Cups for the shop in the port"])
+@pytest.mark.parametrize("shape", [_table_row, _table_row_in_one_array])
+def test_columns_do_not_move(tmp_path: Path, out: Path, shape: object, new: str) -> None:
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, shape)  # type: ignore[arg-type]
+    before = line_of(source, "Kochi")
+    edit(source, out, "Cups", new, reflow=False)
+    after = line_of(out, new)
+    assert span(after, new)[1] < span(after, "Kochi")[0]
+    for cell in ("Kochi", "120"):
+        assert span(after, cell) == pytest.approx(span(before, cell), abs=TOLERANCE)
+    unchanged_except(source, out, "Cups")
+
+
+def test_a_squeeze_does_not_touch_other_columns(tmp_path: Path, out: Path) -> None:
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, _table_row_in_one_array)
+    kinds = edit(source, out, "Cups", "Cups for the shop in the port", reflow=False)
+    assert "kerning_compressed" in kinds
+    normal, line = widths(line_of(source, "Kochi")), line_of(out, "Kochi")
+    for g in line[text(line).index("Kochi") :]:
+        assert g.x1 - g.x0 == pytest.approx(normal[g.font, g.text], abs=TOLERANCE)
+
+
+def test_text_already_squeezed_stays_squeezed(tmp_path: Path, out: Path) -> None:
+    """A horizontal scale the file sets itself applies to the new word and to what follows."""
+
+    def stream(font: EmbeddedFont) -> str:
+        return f"BT /F1 12 Tf 80 Tz 1 0 0 1 40 100 Tm {show(font, SENTENCE)} ET"
+
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, stream)
+    edit(source, out, "30 days", "120 days", reflow=False)
+    assert_flows(line_of(out, "120 days"))
+    assert_natural(source, out, "120 days")
+
+
+def test_an_empty_string_in_an_array_does_not_hide_the_match(tmp_path: Path, out: Path) -> None:
+    def stream(font: EmbeddedFont) -> str:
+        parts = f"<> -10 <{font.encode('Order ')}> -20 <{font.encode('4521 left')}>"
+        return f"BT /F1 12 Tf 1 0 0 1 40 100 Tm [{parts}] TJ ET"
+
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, stream)
+    edit(source, out, "4521", "78", reflow=False)
+    assert text(line_of(out, "78")) == "Order 78 left"
+
+
+# ── Several edits ─────────────────────────────────────────────────────
+
+
+def test_chrome_replace_all_on_one_line(tmp_path: Path, out: Path) -> None:
+    def stream(font: EmbeddedFont) -> str:
+        line = "8 cups, 8 plates and 8 boxes."
+        return (
+            "0.24 0 0 -0.24 0 200 cm q 3.125 0 0 3.125 0 0 cm "
+            f"BT /F1 16 Tf 1 0 0 -1 53.3333 133.3333 Tm {show_per_glyph(font, line, 16)} ET Q"
+        )
+
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, stream)
+    results = replace_all(str(source), "8", "120", str(out))
+    assert [r.success for r in results] == [True] * 3
+    line = line_of(out, "120")
+    assert text(line) == "120 cups, 120 plates and 120 boxes."
+    assert_flows(line)
+
+
+def test_chrome_batch_edits_on_one_line(out: Path) -> None:
+    results = batch_replace(
+        str(CHROME), [Edit("Payment", "The payment"), Edit("30 days", "120 days")], str(out)
+    )
+    assert [r.success for r in results] == [True, True]
+    line = line_of(out, "120 days")
+    assert text(line) == "The payment is due within 120 days of delivery."
+    shifted = [g.x0 for g in line[len("The payment") :]]
+    before = [g.x0 for g in line_of(CHROME, "30 days")[len("Payment") :]]
+    gaps = [b - a for a, b in zip(before[:16], shifted[:16], strict=True)]
+    assert max(gaps) - min(gaps) < TOLERANCE  # " is due within " moved as one
+    behind = [b - a for a, b in zip(before[-14:], shifted[-14:], strict=True)]
+    assert max(behind) - min(behind) < TOLERANCE  # " of delivery." too, and further
+    digit = line[text(line).index("1")]
+    assert behind[0] - gaps[0] == pytest.approx(digit.x1 - digit.x0, abs=TOLERANCE)
+
+
+@pytest.mark.parametrize("verb", ["batch", "all"])
+def test_an_edit_made_before_a_rewrap_is_not_lost(tmp_path: Path, out: Path, verb: str) -> None:
+    """The page is re-read after a re-wrap; edits already made on it must be in it."""
+
+    def stream(font: EmbeddedFont) -> str:
+        first = "The total is 80 rupees for the cups."
+        return (
+            f"BT /F1 12 Tf 1 0 0 1 40 180 Tm {show(font, first)} ET "
+            f"BT /F1 12 Tf 1 0 0 1 40 60 Tm {show(font, 'Send 80 in May please.')} ET"
+        )
+
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, stream)
+    if verb == "batch":
+        long = "one hundred and twenty rupees and no more"
+        edits = [Edit("80 rupees", long), Edit("May", "Jun")]
+        assert all(r.success for r in batch_replace(str(source), edits, str(out)))
+        assert "Send 80 in Jun please." in text(glyphs(out))
+        assert "twenty" in text(glyphs(out))
+    else:
+        long = "one hundred and twenty thousand"
+        assert all(r.success for r in replace_all(str(source), "80", long, str(out)))
+        assert text(glyphs(out)).count("twenty") == 2
+
+
+# ── Re-wrapping ───────────────────────────────────────────────────────
+
+
+def test_a_scaled_page_is_not_rewrapped_into_the_wrong_place(tmp_path: Path, out: Path) -> None:
+    """Re-wrap writes page coordinates; under a scaled page they mean another place."""
+
+    def stream(font: EmbeddedFont) -> str:
+        return (
+            "q 0.5 0 0 0.5 0 0 cm BT /F1 24 Tf 1 0 0 1 80 200 Tm "
+            f"{show(font, 'Payment is due within 30 days of')} "
+            f"0 -40 Td {show(font, 'delivery of the last box.')} ET Q"
+        )
+
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, stream)
+    assert edit(source, out, "30 days", "one hundred days", reflow=True) == []
+    line = line_of(out, "one hundred days")
+    assert (line[0].x0, line[0].y) == pytest.approx((40, 100), abs=TOLERANCE)
+    assert_flows(line)
+    unchanged_except(source, out, "30 days")
+
+
+# ── A full line, on a page Chrome printed ─────────────────────────────
+
+PARAGRAPH = (
+    "The boxes leave the workshop on Monday and reach the port two days later, where the "
+    "agent checks the seal, signs the paper and loads them on the ship."
+)
+
+
+def lines_of(path: Path | str) -> list[list[Glyph]]:
+    """The lines of text on the page, top to bottom."""
+    by_y: dict[float, list[Glyph]] = {}
+    for g in glyphs(path):
+        by_y.setdefault(round(g.y, 1), []).append(g)
+    return [by_y[y] for y in sorted(by_y, reverse=True)]
+
+
+def rows(path: Path | str) -> list[str]:
+    """The same as text. A gap reads as a space: where a line used to end there is no
+    space glyph in the file, only the way to the next line. A hole reads as a column."""
+    result: list[str] = []
+    for line in lines_of(path):
+        read = line[0].text
+        for left, right in zip(line, line[1:], strict=False):
+            gap = right.x0 - left.x1
+            assert gap > -2.0, f"overlap of {-gap:.1f}pt in {text(line)!r}"
+            if gap > 5.0:
+                read += " | "
+            elif gap > 2.0 and " " not in (left.text, right.text):
+                read += " "
+            read += right.text
+        result.append(read.strip())
+    return result
+
+
+def test_chrome_a_full_line_wraps_into_the_next(out: Path) -> None:
+    kinds = edit(CHROME, out, "Monday and", "Monday morning and")
+    assert kinds == []
+    before, after = rows(CHROME), rows(out)
+    assert after[:-3] == before[:-3]
+    assert " ".join(after[-3:]) == PARAGRAPH.replace("Monday and", "Monday morning and")
+    assert after[-3].endswith("Monday morning and")  # where Chrome breaks it too
+    assert_natural(CHROME, out, "Monday morning and")
+    left = lines_of(CHROME)[-1][0].x0
+    for line in lines_of(out)[-3:]:
+        assert line[0].x0 == pytest.approx(left, abs=0.5)
+        assert line[-1].x1 < 425.04 - left + 0.5
+
+
+def test_chrome_rewrap_can_be_turned_off(out: Path) -> None:
+    kinds = edit(CHROME, out, "Monday and", "Monday morning and", reflow=False)
+    assert kinds == ["kerning_compressed"]
+    assert len(rows(out)) == len(rows(CHROME))
+    unchanged_except(CHROME, out, "Monday and")
+
+
+def _paragraph(lines: list[str], *, below: str = "", rule: bool = False) -> object:
+    """A paragraph as Chrome writes it, 16 units with a 24 unit leading (12 and 18 pt)."""
+
+    def stream(font: EmbeddedFont) -> str:
+        ops = ["0.24 0 0 -0.24 0 200 cm q 3.125 0 0 3.125 0 0 cm"]
+        for n, words in enumerate([*lines, *([below] if below else [])]):
+            y = 60 + 24 * n
+            ops.append(f"BT /F1 16 Tf 1 0 0 -1 53.3333 {y} Tm")
+            ops.append(show_per_glyph(font, words, 16) + " ET")
+        return " ".join([*ops, "Q"])
+
+    return stream
+
+
+FULL = [
+    "The boxes leave the workshop on Monday and",
+    "reach the port of Kochi two days later, where",
+    "the agent signs for them.",
+]
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("Monday", "Monday morning"),
+        ("The boxes", "The seven large boxes"),
+        ("workshop on Monday and", "warehouse by the river early on Monday and"),
+        ("Kochi", "Thiruvananthapuram"),
+        ("and\nreach", "and then slowly reach"),  # the match itself runs over the line end
+        ("agent signs for them", "agent signs for them and sends the paper home by post"),
+    ],
+)
+def test_words_flow_from_line_to_line(tmp_path: Path, out: Path, old: str, new: str) -> None:
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, _paragraph(FULL))  # type: ignore[arg-type]
+    assert edit(source, out, old, new) == []
+    after = rows(out)
+    assert " ".join(after) == "\n".join(FULL).replace(old, new).replace("\n", " ")
+    for line in lines_of(out):
+        assert line[0].x0 == pytest.approx(40, abs=TOLERANCE)
+        assert line[-1].x1 <= 360 + TOLERANCE
+    ys = [line[0].y for line in lines_of(out)]
+    for upper, lower in zip(ys, ys[1:], strict=False):
+        assert upper - lower == pytest.approx(18, abs=TOLERANCE)
+
+
+def test_no_new_line_where_there_is_no_room_for_one(tmp_path: Path, out: Path) -> None:
+    """The last line is full and other text stands right below: squeeze, and say so."""
+    lines = [*FULL[:2], "the agent signs for them and sends it home."]
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, _paragraph(lines, below="Total"))  # type: ignore[arg-type]
+    kinds = edit(source, out, "signs for them", "signs for all of them there and then")
+    assert kinds == ["kerning_compressed"]
+    assert rows(out)[-1] == "Total"
+    assert len(rows(out)) == 4
+    unchanged_except(source, out, "signs for them")
+
+
+def test_short_lines_of_an_address_do_not_flow_together(tmp_path: Path, out: Path) -> None:
+    source = tmp_path / "in.pdf"
+    address = ["Anna Jacob", "Marine Drive 42", "Kochi 682031"]
+    build_placed_text_pdf(source, _paragraph(address))  # type: ignore[arg-type]
+    edit(source, out, "Marine Drive 42", "The old lighthouse, Marine Drive 42")
+    assert rows(out) == ["Anna Jacob", "The old lighthouse, Marine Drive 42", "Kochi 682031"]
+
+
+def test_an_edited_chrome_page_is_the_page_chrome_would_have_printed(tmp_path: Path) -> None:
+    """``chrome_order_edited.pdf`` is the same page printed by Chrome with the new words.
+
+    The table is left out: Chrome sizes its columns by their content.
+    """
+    current = CHROME
+    for n, (old, new) in enumerate(
+        [
+            ("30 days", "120 days"),
+            ("4,500 rupees", "500 rupees"),
+            ("Write", "Write on Monday"),
+            ("Monday and", "Monday morning and"),
+        ]
+    ):
+        edited = tmp_path / f"{n}.pdf"
+        assert edit(current, edited, old, new) == []
+        current = edited
+    printed = lines_of(CHROME.with_name("chrome_order_edited.pdf"))
+    ours = lines_of(current)
+    assert len(ours) == len(printed)
+    for a, b in zip(ours, printed, strict=True):
+        if "|" in rows(current)[ours.index(a)]:
+            continue
+        a, b = ([g for g in line if g.text != " "] for line in (a, b))
+        assert text(a) == text(b)
+        for mine, chromes in zip(a, b, strict=True):
+            # Half a point: Chrome also kerns between the new word and its neighbour.
+            assert (mine.x0, mine.y) == pytest.approx((chromes.x0, chromes.y), abs=0.51)
+
+
+# ── Alignment ─────────────────────────────────────────────────────────
+
+
+def _placed(items: list[tuple[str, float, float, str]]) -> object:
+    """Words at (x, y); ``align`` says which part of the word stands at x.
+
+    The page is scaled by ``cm``, as most producers but reportlab do it: on a
+    page that is not, longer text goes to ``reflow_paragraph`` first.
+    """
+
+    def stream(font: EmbeddedFont) -> str:
+        ops = []
+        for words, x, y, align in items:
+            width = font.advance(words, 12)
+            left = x - {"left": 0.0, "right": width, "center": width / 2}[align]
+            at = f"{2 * left:.4f} {2 * y}"
+            ops.append(f"BT /F1 24 Tf 1 0 0 1 {at} Tm {show(font, words)} ET")
+        return f"q 0.5 0 0 0.5 0 0 cm {' '.join(ops)} Q"
+
+    return stream
+
+
+SUMS = [
+    ("Amount", 300.0, 160.0, "right"),
+    ("18,000", 300.0, 140.0, "right"),
+    ("4,000", 300.0, 120.0, "right"),
+    ("Tea cups", 60.0, 140.0, "left"),
+    ("Plates", 60.0, 120.0, "left"),
+]
+
+
+@pytest.mark.parametrize("new", ["118,000", "9,000", "1,118,000"])
+def test_right_aligned_sums_stay_right_aligned(tmp_path: Path, out: Path, new: str) -> None:
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, _placed(SUMS))  # type: ignore[arg-type]
+    edit(source, out, "18,000", new, reflow=False)
+    assert span(line_of(out, new), new)[1] == pytest.approx(300, abs=TOLERANCE)
+    assert_natural(source, out, new)
+    unchanged_except(source, out, "18,000")
+    edit(source, out, "Tea cups", "Large tea cups", reflow=False)
+    assert span(line_of(out, "Large"), "Large")[0] == pytest.approx(60, abs=TOLERANCE)
+
+
+def test_words_in_front_of_a_right_aligned_edit_move_too(tmp_path: Path, out: Path) -> None:
+    source = tmp_path / "in.pdf"
+    lines = [("Clay Works", 360.0, 160.0, "right"), ("Kochi, Kerala", 360.0, 144.0, "right")]
+    build_placed_text_pdf(source, _placed(lines))  # type: ignore[arg-type]
+    assert edit(source, out, "Kerala", "Kerala 682031", reflow=False) == []
+    line = line_of(out, "682031")
+    assert text(line) == "Kochi, Kerala 682031"
+    assert line[-1].x1 == pytest.approx(360, abs=TOLERANCE)
+    assert_flows(line)
+
+
+def test_a_centred_name_stays_centred(tmp_path: Path, out: Path) -> None:
+    source = tmp_path / "in.pdf"
+    lines = [
+        ("Certificate of completion", 200.0, 160.0, "center"),
+        ("Anna Jacob", 200.0, 120.0, "center"),
+        ("for the course in May", 200.0, 90.0, "center"),
+    ]
+    build_placed_text_pdf(source, _placed(lines))  # type: ignore[arg-type]
+    assert edit(source, out, "Anna Jacob", "Alexandra Thomas Varghese") == []
+    left, right = span(line_of(out, "Alexandra"), "Alexandra Thomas Varghese")
+    assert (left + right) / 2 == pytest.approx(200, abs=TOLERANCE)
+    unchanged_except(source, out, "Anna Jacob")
+
+
+def test_a_full_line_is_set_tighter_as_a_whole(tmp_path: Path, out: Path) -> None:
+    """No line below is free: a little off every letter instead of a lot off one word."""
+    source = tmp_path / "in.pdf"
+    lines = [
+        ("Payment is due within 30 days of delivery to us.", 40.0, 100.0, "left"),
+        ("Total", 40.0, 84.0, "left"),
+    ]
+    build_placed_text_pdf(source, _placed(lines), size=(390, 200))  # type: ignore[arg-type]
+    kinds = edit(source, out, "30 days", "thirty days or")
+    assert kinds == []  # 95 percent or more is not worth a warning
+    line = line_of(out, "thirty days or")
+    normal = widths(line_of(source, "30 days"))
+    ratios = [(g.x1 - g.x0) / normal[g.font, g.text] for g in line if (g.font, g.text) in normal]
+    assert min(ratios) > 0.95
+    assert max(ratios) - min(ratios) < 0.01
+    assert_flows(line)
+    assert line[-1].x1 == pytest.approx(350, abs=TOLERANCE)
+    unchanged_except(source, out, "30 days")
+
+
+def test_a_justified_paragraph_stays_justified(tmp_path: Path, out: Path) -> None:
+    lines = [
+        "The boxes leave the workshop on Monday and will",
+        "reach the port of Kochi two days later, where our",
+        "own agent signs for them and loads them on the",
+        "ship to Rotterdam.",
+    ]
+
+    def stream(font: EmbeddedFont) -> str:
+        ops = []
+        for n, line in enumerate(lines):
+            words = line.split()
+            free = 320 - sum(font.advance(w, 12) for w in words)
+            gap = free / (len(words) - 1) if n < 3 else font.advance(" ", 12)
+            x = 40.0
+            for word in words:
+                at = f"{2 * x:.4f} {320 - 36 * n}"
+                ops.append(f"BT /F1 24 Tf 1 0 0 1 {at} Tm {show(font, word)} ET")
+                x += font.advance(word, 12) + gap
+        return f"q 0.5 0 0 0.5 0 0 cm {' '.join(ops)} Q"
+
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, stream)
+    assert edit(source, out, "Monday", "Monday morning") == []
+    after = lines_of(out)
+    assert len(after) == 4
+    for line in after[:-1]:
+        assert line[0].x0 == pytest.approx(40, abs=TOLERANCE)
+        assert line[-1].x1 == pytest.approx(360, abs=0.1)
+    assert after[-1][-1].x1 < 350
+
+
+def test_a_new_line_keeps_the_usual_distance(tmp_path: Path, out: Path) -> None:
+    source = tmp_path / "in.pdf"
+    lines = [
+        ("Anna Jacob", 40.0, 160.0, "left"),
+        ("Marine Drive 42", 40.0, 141.0, "left"),
+        ("Kochi", 40.0, 122.0, "left"),
+        ("Payment is due within 30 days", 200.0, 160.0, "left"),
+    ]
+    build_placed_text_pdf(source, _placed(lines), size=(440, 200))  # type: ignore[arg-type]
+    assert edit(source, out, "30 days", "thirty working days") == []
+    assert line_of(out, "Marine")[-1].text == "s"  # "days" stands next to the address
+    unmoved = [line_of(out, w)[0].x0 for w in ("Anna", "Marine", "Kochi")]
+    assert unmoved == pytest.approx([40, 40, 40], abs=TOLERANCE)
+
+
+def test_chrome_no_old_gaps_in_the_underline_of_an_edited_link(out: Path) -> None:
+    """Chrome breaks the underline where letters cross it; the old letters are gone."""
+    edit(CHROME, out, "orders@example.com", "stores@home.com")
+    with pikepdf.open(out) as pdf:
+        inst = [
+            ([float(v) for v in operands], str(operator))
+            for operands, operator in pikepdf.parse_content_stream(pdf.pages[0])
+            if str(operator) in ("m", "l", "re")
+        ]
+    holes = [v[0] for v, op in inst if op == "m" and 0 < v[0] < 1700]
+    assert holes == []
+
+
+# ── A page nobody scaled: reportlab ───────────────────────────────────
+
+
+@pytest.fixture
+def letter(tmp_path: Path) -> Path:
+    """A title, a table and a sentence drawn whole, in a standard font without widths."""
+    from reportlab.pdfgen import canvas  # type: ignore[import-untyped]
+
+    path = tmp_path / "letter.pdf"
+    page = canvas.Canvas(str(path), pagesize=(420, 300))
+    page.setFont("Helvetica-Bold", 18)
+    page.drawCentredString(210, 260, "Order 4521")
+    page.setFont("Helvetica", 11)
+    for y, (item, town, amount) in zip(
+        (220, 202), (("Tea cups", "Kochi", "18,000"), ("Plates", "Pune", "4,000")), strict=True
+    ):
+        page.drawString(50, y, item)
+        page.drawString(180, y, town)
+        page.drawRightString(370, y, amount)
+    page.drawString(50, 170, "Payment is due within 30 days of delivery.")
+    page.save()
+    return path
+
+
+def test_reportlab_text_that_fits_stays_on_its_line(letter: Path, out: Path) -> None:
+    """These went to the paragraph re-wrap, which broke the title in four lines and
+    ran the table together into one sentence."""
+    before = rows(letter)
+    for old, new in [
+        ("Order 4521", "Order 4521, second part"),
+        ("Tea cups", "Large tea cups"),
+        ("Kochi", "Mangaluru"),
+        ("18,000", "118,000"),
+        ("30 days", "100 days"),
+        ("30 days", "5 days"),
+    ]:
+        assert edit(letter, out, old, new) == [], old
+        assert rows(out) == [row.replace(old, new) for row in before]
+        unchanged_except(letter, out, old)
+        assert_natural(letter, out, new)
+    edit(letter, out, "Order 4521", "Order 4521, second part")
+    left, right = span(line_of(out, "second"), "Order 4521, second part")
+    assert (left + right) / 2 == pytest.approx(210, abs=TOLERANCE)
+    edit(letter, out, "18,000", "118,000")
+    assert span(line_of(out, "118,000"), "118,000")[1] == pytest.approx(370, abs=TOLERANCE)

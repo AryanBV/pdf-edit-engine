@@ -3,7 +3,7 @@
 POS-GATE root-fix invariant (sibling: INV-POS-1). When the edited run's
 text matrix is non-axis-aligned (rotated or sheared — NOT
 ``a~1 AND b~0 AND c~0 AND d~1`` within epsilon ~1e-3),
-``surgeon._adjust_subsequent_positioning`` must NOT subtract the horizontal
+``placement`` must NOT add the horizontal
 ``width_delta`` from the trailing run's ``Td``/``Tm`` operand (that shift is
 along the wrong axis under rotation and visibly mis-places the trailing
 text). Instead the engine must:

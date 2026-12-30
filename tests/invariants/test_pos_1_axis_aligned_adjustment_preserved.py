@@ -1,17 +1,16 @@
-"""INV-POS-1: axis-aligned trailing-text adjustment is preserved (regression guard).
+"""INV-POS-1: on an upright line, the words after an edit follow it.
 
-POS-GATE root-fix invariant (sibling: INV-POS-2). The fix teaches
-``surgeon._adjust_subsequent_positioning`` to SKIP horizontal width-delta
-compensation when the edited run's text matrix is non-axis-aligned. This
-probe pins the OTHER half of the contract: an **axis-aligned** edit
-(``Tm = [1 0 0 1 x y]``) must remain EXACTLY as before — the trailing
-``Td`` operand is still compensated by ``-width_delta`` and NO
-``positioning_adjustment_skipped`` Degradation is emitted.
+Sibling of INV-POS-2 (text that is not upright: the following words are left
+alone and ``positioning_adjustment_skipped`` says so). On an upright line
+(``Tm = [1 0 0 1 x y]``) the trailing ``Td`` operand changes by exactly the
+change in width, and no such Degradation is emitted.
 
-Regression guard — fails if the POS-GATE block in surgeon.py (axis-alignment
-gate + positioning_adjustment_skipped emission) is reverted in a way that
-regresses the happy path. The byte-shape assertion (trailing ``Td`` tx changed
-by ``-width_delta``) is the load-bearing regression lock.
+Until 0.2.0 this file pinned the opposite sign (``-width_delta``). A ``Td``
+starts from the beginning of the previous line of text, not from the cursor, so
+the trailing words do not move by themselves: a shorter word needs a smaller
+``tx`` to close the gap, a longer one a larger ``tx`` to make room. With the
+old sign "illi" -> "WWWW" pulled the next word from x=160 to x=102, on top of
+the new one.
 """
 
 from __future__ import annotations
@@ -78,14 +77,8 @@ def test_inv_pos_1_axis_aligned_matrix_is_axis_aligned(axis_pdf: Path) -> None:
 
 
 @_no_font
-def test_inv_pos_1_axis_aligned_adjustment_still_applied(axis_pdf: Path, tmp_path: Path) -> None:
-    """Axis-aligned edit: trailing Td IS compensated and NO skip Degradation fires.
-
-    Regression lock for the POS-GATE root fix. The trailing ``Td`` tx must
-    move by exactly ``-width_delta`` (replacement narrower → tx increases),
-    matching pre-fix behaviour byte-for-byte, and the result must carry no
-    ``positioning_adjustment_skipped`` event.
-    """
+def test_inv_pos_1_trailing_text_follows_the_edit(axis_pdf: Path, tmp_path: Path) -> None:
+    """The trailing Td moves by the change in width, and nothing is reported as skipped."""
     before_tx = _trailing_td_tx(str(axis_pdf))
 
     matches = find(str(axis_pdf), _TARGET)
@@ -100,13 +93,10 @@ def test_inv_pos_1_axis_aligned_adjustment_still_applied(axis_pdf: Path, tmp_pat
     )
 
     after_tx = _trailing_td_tx(str(out))
-    # Compensation was applied: a narrower replacement (width_delta < 0)
-    # increases the trailing tx (tx_new = tx_old - width_delta).
-    assert after_tx != pytest.approx(before_tx, abs=1e-6), (
-        "axis-aligned trailing Td must be adjusted (compensation applied), "
-        f"but tx was unchanged at {after_tx}"
-    )
-    assert after_tx > before_tx, (
-        "narrower replacement should increase the trailing Td tx "
+    old_width = sum(ch.width for ch in matches[0].characters)
+    new_width = sum(ch.width for ch in find(str(out), _REPLACEMENT)[0].characters)
+    assert new_width < old_width - 0.5, "the replacement must be narrower for this test to bite"
+    assert after_tx - before_tx == pytest.approx(new_width - old_width, abs=0.01), (
+        f"the gap should close by {old_width - new_width:.2f}pt "
         f"(tx_old={before_tx}, tx_new={after_tx})"
     )

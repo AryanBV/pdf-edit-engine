@@ -227,7 +227,7 @@ def test_inv_g_11_same_length_wide_replacement_no_reflow(tmp_path: Path) -> None
 
 @_no_font
 def test_inv_g_11_length_increase_still_reflows(tmp_path: Path) -> None:
-    """``iii`` -> ``iiiXXXX`` (genuine length increase): reflow STILL applies.
+    """``iii`` -> ``iii XXXX XXXX ...`` (more than the line holds): reflow STILL applies.
 
     The over-suppression control (CRITICAL — prevents the length-equality guard
     from blanket-suppressing real reflow). A length-INCREASING replacement adds
@@ -236,14 +236,14 @@ def test_inv_g_11_length_increase_still_reflows(tmp_path: Path) -> None:
     width gate by length-equality ONLY, so a true length change still routes
     through ``reflow_paragraph`` and reports ``reflow_applied=True``.
 
-    Passes today (the width gate trips AND the lengths differ) and must keep
-    passing after the INV-G-11 fix.
+    The new text has to be longer than the line can hold: text that fits stays
+    on its line (see ``tests/test_placement.py``).
     """
     phrase = f"{_NARROW_TOKEN} middle tail"
     src = tmp_path / "len_increase.pdf"
     font = _build_narrow_token_pdf(src, phrase)
 
-    new_text = _NARROW_TOKEN + "XXXX"  # genuine length increase (3 -> 7 chars)
+    new_text = _NARROW_TOKEN + " XXXX" * 24  # more than one line
     assert len(new_text) > len(_NARROW_TOKEN), "control must be a real length increase"
     old_w = font.advance(_NARROW_TOKEN, _FONT_SIZE)  # type: ignore[attr-defined]
     new_w = font.advance(new_text, _FONT_SIZE)  # type: ignore[attr-defined]

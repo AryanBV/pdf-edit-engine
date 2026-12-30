@@ -35,7 +35,7 @@ from pdf_edit_engine.models import (
     TextMatch,
 )
 from pdf_edit_engine.widths import (
-    DEFAULT_WIDTH,
+    GlyphWidths,
     parse_cid_widths,
     parse_simple_widths,
 )
@@ -84,14 +84,14 @@ def _normalize_color_operand(operand: Any) -> tuple[str, Any]:
 # ── Width helpers ─────────────────────────────────────────────────────
 
 
-def _load_widths_from_ref(font_ref: pikepdf.Object) -> dict[int, float]:
+def _load_widths_from_ref(font_ref: pikepdf.Object) -> GlyphWidths:
     """Parse glyph widths from a raw font reference object.
 
     Args:
         font_ref: Raw font dictionary from page Resources.
 
     Returns:
-        Dict mapping character/CID codes to widths in font units.
+        Table mapping character/CID codes to widths in font units.
     """
     subtype_obj = font_ref.get("/Subtype")
     subtype = str(subtype_obj) if subtype_obj is not None else ""
@@ -102,7 +102,7 @@ def _load_widths_from_ref(font_ref: pikepdf.Object) -> dict[int, float]:
                 pikepdf.Dictionary(cid_font),  # type: ignore[arg-type]
             )
         except (KeyError, IndexError):
-            return {}
+            return GlyphWidths()
     return parse_simple_widths(
         pikepdf.Dictionary(font_ref),  # type: ignore[arg-type]
     )
@@ -110,7 +110,7 @@ def _load_widths_from_ref(font_ref: pikepdf.Object) -> dict[int, float]:
 
 def _get_space_width(
     resolver: FontResolver,
-    widths: dict[int, float],
+    widths: GlyphWidths,
     font_size: float,
     horizontal_scaling: float,
     word_spacing: float,
@@ -136,7 +136,7 @@ def _get_space_width(
             char_code = encoded[0]
         else:
             return font_size * 0.25 * horizontal_scaling + word_spacing
-        w = widths.get(char_code, DEFAULT_WIDTH)
+        w = widths.width_of(char_code)
         return (w / 1000.0) * font_size * horizontal_scaling + word_spacing
     except KeyError:
         return font_size * 0.25 * horizontal_scaling + word_spacing
@@ -145,7 +145,7 @@ def _get_space_width(
 def _measure_word(
     word: str,
     resolver: FontResolver,
-    widths: dict[int, float],
+    widths: GlyphWidths,
     font_size: float,
     horizontal_scaling: float,
     char_spacing: float,
@@ -177,7 +177,7 @@ def _measure_word(
             char_code = (encoded[i] << 8) | encoded[i + 1]
         else:
             char_code = encoded[i]
-        w = widths.get(char_code, DEFAULT_WIDTH)
+        w = widths.width_of(char_code)
         total += (w / 1000.0) * font_size * horizontal_scaling + char_spacing
     # Remove trailing char_spacing (applied per-char but not after last)
     if n_chars > 0:
@@ -1456,29 +1456,26 @@ def reflow_paragraph(
     _assert_match_addressable(_ops_for_validation, match, font_resolver)
 
     # B.12 rotation gate (INV-B-8): paragraph reflow re-emits a FRESH identity
-    # text matrix (``_build_replacement_ops`` writes ``Tm = [1 0 0 1 ...]``).
-    # On a non-axis-aligned (rotated/sheared) run that silently flattens the
-    # rotation, so refuse here — BEFORE any font extension, line-breaking, or
-    # ops mutation (no partial mutation, dry_run-parity-safe). The reuse of
-    # ``_governing_tm_linear`` + ``_matrix_is_axis_aligned`` mirrors the
-    # surgeon import pattern just above and POS-GATE's decision. ``None`` from
-    # ``_governing_tm_linear`` means the BT-reset identity matrix governs the
-    # run → axis-aligned → proceed. The rotation-safe splice (same-length) and
-    # Tz-kerning (length-change, no reflow) paths never reach here, so they
-    # keep the original ``Tm`` and are NOT refused (INV-B-7).
-    from pdf_edit_engine.surgeon import _governing_tm_linear, _matrix_is_axis_aligned
+    # text matrix with page coordinates (``_build_replacement_ops`` writes
+    # ``Tm = [1 0 0 1 x y]``). On a rotated run that silently flattens the
+    # rotation, and on a page that is scaled, flipped or shifted by ``cm`` it
+    # puts the paragraph somewhere else at another size. Refuse here, BEFORE
+    # any font extension, line-breaking, or ops mutation (no partial mutation,
+    # dry_run-parity-safe). ``surgeon`` edits upright text on such pages in
+    # line and never gets here with it.
+    from pdf_edit_engine.pagetext import text_frame
 
-    _tm_linear = _governing_tm_linear(_ops_for_validation, min(match.operator_refs))
-    if _tm_linear is not None and not _matrix_is_axis_aligned(*_tm_linear):
-        _a, _b, _c, _d = _tm_linear
+    _frame = text_frame(_ops_for_validation, min(match.operator_refs))
+    if not _frame.neutral:
+        _a, _b, _c, _d = _frame.linear
         return EditResult(
             success=False,
             original_text=match.matched_text,
             new_text=new_text,
             font_action="kept",
             warnings=[
-                "Rotated/sheared text cannot be reflowed; edit refused to "
-                "avoid silently flattening rotation.",
+                "Text on a rotated, scaled or shifted page cannot be reflowed; "
+                "edit refused to avoid misplacing the paragraph.",
             ],
             fidelity_report=FidelityReport(
                 font_substituted=None,

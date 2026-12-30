@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from dataclasses import dataclass
 from typing import Any, Literal
 
 import pikepdf
@@ -33,6 +32,8 @@ from pdf_edit_engine.models import (
     TextCharacter,
     TextMatch,
 )
+from pdf_edit_engine.pagetext import Bundle, expand, text_frame
+from pdf_edit_engine.placement import line_has_room, place_text
 from pdf_edit_engine.widths import GlyphWidthCache
 
 logger = logging.getLogger(__name__)
@@ -209,6 +210,13 @@ def _multi_match_refusal_result(match: TextMatch, replacement: str, group_size: 
                 )
             ],
         ),
+    )
+
+
+def _stream_position(match: TextMatch) -> tuple[int, int, int]:
+    """Where in the content stream the match ends; edits run from the last to the first."""
+    return max(
+        (c.operator_index, c.tj_fragment_index or 0, c.byte_position) for c in match.characters
     )
 
 
@@ -429,8 +437,8 @@ def _assert_match_addressable(
                         break
                     count += 1
         else:
-            # Tj / ' / " — single string operand
-            raw = bytes(operands[0])
+            # Tj / ' / " — the string is the last operand (" has its spacing first)
+            raw = bytes(operands[-1])
     except (IndexError, AttributeError, TypeError) as exc:
         raise OperatorError(
             f"Stale TextMatch: failed to read operand at op {op_idx} "
@@ -495,33 +503,12 @@ def _nth_string_index(tj_items: list[object], frag_idx: int) -> int:
     raise OperatorError(msg)
 
 
-def _splice_bytes(
-    raw: bytes,
-    replacements: list[tuple[int, bytes]],
-    byte_width: int,
-) -> bytes:
-    """Splice replacement bytes into raw string data at given positions.
-
-    Args:
-        raw: Original raw bytes from the string operand.
-        replacements: List of (byte_position, new_bytes) pairs.
-        byte_width: Bytes per character (1 for WinAnsi, 2 for CIDFont).
-
-    Returns:
-        New raw bytes with replacements applied.
-    """
-    buf = bytearray(raw)
-    for pos, new_bytes in replacements:
-        buf[pos : pos + byte_width] = new_bytes
-    return bytes(buf)
-
-
 def _kerning_decision(factor: float) -> tuple[float | None, Degradation | None]:
     """Map a kerning ``factor`` to a Tz-emit decision and an optional Degradation.
 
     Pure function (no PDF state). Two independent axes:
 
-    - **Tz emission**: emit a Tz operator pair only when the factor differs
+    - **Tz emission**: a Tz operator pair is needed only when the factor differs
       from 100 by more than ±0.05 (visually imperceptible deadzone keeps
       the operator stack clean for unmodified-width replacements).
     - **Degradation emission**: symmetric 95-105 deadzone per design doc §4a.
@@ -551,52 +538,16 @@ def _kerning_decision(factor: float) -> tuple[float | None, Degradation | None]:
     return (factor if needs_scaling else None, deg)
 
 
-def _matrix_is_axis_aligned(a: float, b: float, c: float, d: float, eps: float = 1e-3) -> bool:
-    """Return True iff the text-matrix linear part is the identity within ``eps``.
+def _positioning_skipped(
+    linear: tuple[float, float, float, float], width_delta: float
+) -> Degradation:
+    """The ``positioning_adjustment_skipped`` event for text that is not upright.
 
-    Pure function (no PDF state). The governing text matrix's linear part
-    ``(a, b, c, d)`` is "axis-aligned" when it is the identity
-    (``a~1, b~0, c~0, d~1``). Any rotation, shear, or non-unit scale bakes
-    a non-identity linear part, which means a horizontal width-delta in
-    text space no longer maps 1:1 to a horizontal page-space shift — the
-    trailing-text compensation would be on the wrong axis.
-
-    Args:
-        a: Text-matrix entry [0] (x-scale / cos for rotation).
-        b: Text-matrix entry [1] (shear / sin for rotation).
-        c: Text-matrix entry [2] (shear / -sin for rotation).
-        d: Text-matrix entry [3] (y-scale / cos for rotation).
-        eps: Epsilon for the identity comparison.
-
-    Returns:
-        True when the linear part is the identity within ``eps``.
+    The words after the edit are left where they are when the line is rotated
+    or mirrored on the page (INV-POS-2). ``linear`` is the text matrix times the
+    page matrix: Chrome's flipped ``Tm`` on its flipped page is upright text.
     """
-    return abs(a - 1.0) < eps and abs(b) < eps and abs(c) < eps and abs(d - 1.0) < eps
-
-
-def _positioning_decision(
-    is_axis_aligned: bool,
-    a: float,
-    b: float,
-    c: float,
-    d: float,
-    width_delta: float,
-) -> Degradation | None:
-    """Map an axis-aligned verdict to an optional ``positioning_adjustment_skipped``.
-
-    Pure function (no PDF state), mirroring ``_kerning_decision`` so the
-    decision is unit-testable and dry_run-parity-safe: it is computed
-    identically in both the dry_run and non-dry-run paths, while only the
-    ops mutation in ``_adjust_subsequent_positioning`` stays gated on
-    ``not dry_run``.
-
-    Returns a typed ``Degradation(kind="positioning_adjustment_skipped",
-    severity="warning")`` when the governing text matrix is non-axis-aligned
-    (the horizontal trailing-text compensation will be declined), else
-    ``None``.
-    """
-    if is_axis_aligned:
-        return None
+    a, b, c, d = linear
     return Degradation(
         kind="positioning_adjustment_skipped",
         detail=f"tm=[{a:.3f} {b:.3f} {c:.3f} {d:.3f}],width_delta={width_delta:.2f}pt",
@@ -610,6 +561,8 @@ _SHOW_TEXT_OPS: frozenset[str] = frozenset({"Tj", "TJ", "'", '"'})
 
 def _op_str(inst: Any) -> str:
     """Return the operator string for a parsed instruction or (operands, op) tuple."""
+    if isinstance(inst, Bundle):  # an edited show operator, now several or none
+        return _op_str(inst[0]) if inst else ""
     if hasattr(inst, "operator"):
         return str(inst.operator)
     return str(inst[1])
@@ -686,7 +639,7 @@ def _operand_bytes_after_deletion(
     operands = inst.operands if hasattr(inst, "operands") else inst[0]
     if not operands:
         return b""
-    first: Any = operands[0]
+    first: Any = operands[-1]  # the string shown; " has its spacing in front
     out = bytearray()
     if _op_str(inst) == "TJ":
         for item in list(first):
@@ -722,7 +675,7 @@ def _matched_cid_run(
     operands = inst.operands if hasattr(inst, "operands") else inst[0]
     if not operands:
         return b""
-    first: Any = operands[0]
+    first: Any = operands[-1]  # the string shown; " has its spacing in front
     bw = byte_width if byte_width > 0 else 1
     run = bytearray()
     if _op_str(inst) == "TJ":
@@ -752,15 +705,13 @@ def _matched_cid_run(
 def _deletion_residue_proven(
     ops: _Ops,
     chars_by_op: dict[int, list[TextCharacter]],
-    op_replacement_map: dict[int, str],
     matched_cid_bytes: dict[int, bytes],
     original_operand_bytes: dict[int, bytes],
 ) -> bool:
     """Prove whether a keep-slot deletion left the deleted occurrence behind.
 
     B.11 / INV-B-10, over-fire root-fix. Position/count-accurate predicate:
-    for every operator whose matched chars were fully deleted
-    (``op_replacement_map`` empty for that op), count how many times the exact
+    for every operator that held matched chars, count how many times the exact
     contiguous matched CID byte run occurs in the operand BEFORE emptying vs
     AFTER. A correct deletion of THIS occurrence must drop that count by at
     least one (the byte slot the deletion emptied no longer carries the run).
@@ -802,7 +753,6 @@ def _deletion_residue_proven(
     Args:
         ops: Parsed content-stream instruction list (post-emptying state).
         chars_by_op: Match characters grouped by operator index.
-        op_replacement_map: Per-operator replacement text (empty => deleted).
         matched_cid_bytes: Per-operator contiguous CID byte run that was
             matched, captured from the ORIGINAL operand before emptying.
         original_operand_bytes: Per-operator full concatenated operand bytes
@@ -813,8 +763,6 @@ def _deletion_residue_proven(
         decrease (the specific deleted occurrence still renders).
     """
     for op_idx, op_chars in chars_by_op.items():
-        if op_replacement_map.get(op_idx, ""):
-            continue  # not a full deletion of this op's span
         run = matched_cid_bytes.get(op_idx, b"")
         if not run:
             continue
@@ -827,141 +775,6 @@ def _deletion_residue_proven(
         if after_count >= before_count:
             return True
     return False
-
-
-def _governing_tm_linear(
-    ops: _Ops, first_op_index: int
-) -> tuple[float, float, float, float] | None:
-    """Recover the governing text matrix's linear part for an edited run.
-
-    Scans BACKWARD from ``first_op_index`` to the nearest preceding ``Tm``
-    operator, stopping at the block-start ``BT`` operator. Returns the
-    ``Tm`` operands ``[0..3]`` as ``(a, b, c, d)``. When ``BT`` is reached
-    with no intervening ``Tm`` (the matrix is the BT-reset identity), or no
-    ``Tm`` is found before the start of the stream, returns ``None`` — the
-    caller treats ``None`` as axis-aligned (identity).
-
-    Args:
-        ops: Parsed content stream instruction list.
-        first_op_index: Index of the first operator in the match
-            (``min(match.operator_refs)``); the scan starts just before it.
-
-    Returns:
-        ``(a, b, c, d)`` linear part of the governing ``Tm``, or ``None``
-        when no governing ``Tm`` precedes the run within its text block.
-    """
-    for i in range(first_op_index, -1, -1):
-        inst = ops[i]
-        op_str = str(inst.operator) if hasattr(inst, "operator") else str(inst[1])
-        if op_str == "Tm":
-            operands = inst.operands if hasattr(inst, "operands") else inst[0]
-            if len(operands) >= 4:
-                return (
-                    float(operands[0]),
-                    float(operands[1]),
-                    float(operands[2]),
-                    float(operands[3]),
-                )
-            return None
-        if op_str == "BT":
-            # Block start with no preceding Tm — text matrix is the
-            # BT-reset identity (axis-aligned).
-            return None
-    return None
-
-
-@dataclass(frozen=True)
-class KerningEncoding:
-    """Result of ``_encode_with_kerning``.
-
-    ``tj_items`` is the list of items to put into a TJ array (typically a
-    single ``pikepdf.String`` when ``tz_factor`` is set; per-glyph kerning
-    ints are no longer emitted as of v0.1.3 Algo A).
-
-    ``tz_factor`` is the horizontal-scaling percentage to apply via the
-    PDF ``Tz`` operator, computed as
-    ``100 * original_width / replacement_width``. ``None`` means no Tz
-    wrapping is needed (factor is within ±0.05 of 100, or the inputs were
-    degenerate).
-
-    ``degradation`` is a typed Degradation event for callers to surface
-    via ``FidelityReport.degradations``: ``kerning_compressed`` (warning)
-    when factor < 95 or ``kerning_widened`` (info) when factor > 105.
-    None within the symmetric 95-105 deadzone.
-    """
-
-    tj_items: list[object]
-    tz_factor: float | None
-    degradation: Degradation | None
-
-
-def _encode_with_kerning(
-    text: str,
-    original_width_page: float,
-    font_size: float,
-    resolver: FontResolver,
-    width_cache: GlyphWidthCache,
-    page: pikepdf.Page,
-    font_name: str,
-    observed: list[str] | None = None,
-) -> KerningEncoding:
-    """Encode text into TJ items with horizontal Tz scaling (Algo A, v0.1.3).
-
-    Replaces the v0.1.2 proportional TJ-gap kerning with a single ``Tz``
-    horizontal-scaling factor applied via the PDF graphics-state operator.
-    ``Tz`` preserves glyph identity regardless of factor — there is no
-    refusal threshold (per design doc §1). Symmetric 95-105 deadzone for
-    Degradation emission: factor < 95 emits ``kerning_compressed``
-    (warning); factor > 105 emits ``kerning_widened`` (info).
-
-    Args:
-        text: Replacement text to encode.
-        original_width_page: Original match width in page-space units.
-        font_size: Font size in points.
-        resolver: FontResolver for encoding characters.
-        width_cache: Glyph width cache.
-        page: PDF page for width lookup.
-        font_name: Font resource name.
-        observed: B.9 out-param threaded to ``encode`` — collects any source
-            substring collapsed into a ligature CID so the caller can surface a
-            ``ligature_substituted`` Degradation. None on width-only probes.
-
-    Returns:
-        KerningEncoding with tj_items (flat single-string list when
-        non-empty), tz_factor (None or the percentage to scale by), and
-        an optional Degradation event.
-    """
-    if not text:
-        return KerningEncoding(tj_items=[], tz_factor=None, degradation=None)
-
-    bw = resolver.byte_width
-    glyph_widths_fu: list[float] = []
-    full_encoded = resolver.encode(text, _observed=observed)
-    for i in range(0, len(full_encoded), bw):
-        glyph_bytes = full_encoded[i : i + bw]
-        char_code = (glyph_bytes[0] << 8) | glyph_bytes[1] if bw == 2 else glyph_bytes[0]
-        glyph_widths_fu.append(width_cache.get_width(page, font_name, char_code))
-
-    # Tz scales horizontally — glyph identity preserved — so the TJ array
-    # collapses to a single flat string. No per-gap kerning ints needed.
-    tj_items: list[object] = [pikepdf.String(full_encoded)] if full_encoded else []
-
-    if not glyph_widths_fu or original_width_page <= 0 or font_size <= 0:
-        return KerningEncoding(tj_items=tj_items, tz_factor=None, degradation=None)
-
-    # Compute factor in font units (avoids page-space round-trip).
-    original_fu = original_width_page * 1000.0 / font_size
-    replacement_fu = sum(glyph_widths_fu)
-    if replacement_fu <= 0 or original_fu <= 0:
-        return KerningEncoding(tj_items=tj_items, tz_factor=None, degradation=None)
-
-    factor = 100.0 * original_fu / replacement_fu
-    tz_factor, degradation = _kerning_decision(factor)
-    return KerningEncoding(
-        tj_items=tj_items,
-        tz_factor=tz_factor,
-        degradation=degradation,
-    )
 
 
 def _rebuild_tj_array(
@@ -1119,72 +932,6 @@ def _calculate_new_width(
     return total
 
 
-def _adjust_subsequent_positioning(
-    ops: _Ops,
-    last_op_index: int,
-    width_delta: float,
-    match_y: float,
-    font_size: float,
-    y_tolerance: float = 2.0,
-    is_axis_aligned: bool = True,
-) -> None:
-    """Adjust positioning of subsequent text to compensate for width change.
-
-    Scans forward from the last matched operator for a Td/TD operator
-    on the same line, adjusting its x-offset by -width_delta.
-
-    Args:
-        ops: Parsed content stream instruction list.
-        last_op_index: Index of the last operator in the match.
-        width_delta: Width difference (positive = text got wider).
-        match_y: Y-coordinate of the match for same-line detection.
-        font_size: Current font size for TJ unit conversion.
-        y_tolerance: Maximum y-difference for same-line detection.
-        is_axis_aligned: When False (the governing text matrix is rotated
-            or sheared), skip the horizontal compensation entirely — the
-            ``-width_delta`` shift is along the wrong axis and would
-            visibly mis-place the trailing text. Defaults to True so every
-            existing caller's axis-aligned behaviour stays byte-identical.
-    """
-    # POS-GATE: a non-axis-aligned governing matrix means the horizontal
-    # width-delta no longer maps 1:1 to a horizontal page shift. Decline the
-    # compensation (the caller surfaces a positioning_adjustment_skipped
-    # Degradation) rather than mutate the trailing operand on the wrong axis.
-    if not is_axis_aligned:
-        return
-    for i in range(last_op_index + 1, len(ops)):
-        inst = ops[i]
-        op_str = str(inst.operator) if hasattr(inst, "operator") else str(inst[1])
-
-        if op_str in ("Td", "TD"):
-            operands = inst.operands if hasattr(inst, "operands") else inst[0]
-            if len(operands) >= 2:
-                # Td operands are (tx, ty) — relative move
-                # Only adjust if on the same line (ty == 0 or very small)
-                ty = float(operands[1])
-                if abs(ty) < y_tolerance:
-                    tx = float(operands[0])
-                    new_tx = tx - width_delta
-                    new_tx_obj = pikepdf.Object.parse(str(new_tx).encode())
-                    ops[i] = ([new_tx_obj, operands[1]], inst.operator)
-                return
-        elif op_str == "Tm":
-            # Absolute text matrix — check y position
-            operands = inst.operands if hasattr(inst, "operands") else inst[0]
-            if len(operands) >= 6:
-                tm_y = float(operands[5])
-                if abs(tm_y - match_y) < y_tolerance:
-                    tm_x = float(operands[4])
-                    new_x = tm_x - width_delta
-                    new_operands = list(operands)
-                    new_operands[4] = pikepdf.Object.parse(str(new_x).encode())
-                    ops[i] = (new_operands, inst.operator)
-                return
-        elif op_str in ("BT", "ET"):
-            # Hit a text block boundary — stop looking
-            return
-
-
 def _apply_single_replacement(
     pdf: pikepdf.Pdf,
     page: pikepdf.Page,
@@ -1194,12 +941,14 @@ def _apply_single_replacement(
     resolver: FontResolver,
     width_cache: GlyphWidthCache,
     resolver_cache: FontResolverCache,
-    dry_run: bool,
+    *,
+    rewrap: bool,
 ) -> tuple[EditResult, FontResolver]:
     """Core replacement logic shared by replace() and replace_all().
 
-    Modifies ops in-place when not dry_run. If encoding fails, attempts
-    automatic font extension before returning failure.
+    Modifies ops in place, in a dry run as well: they are the caller's own copy
+    and only the save is skipped, so both runs report the same. If encoding
+    fails, attempts automatic font extension before returning failure.
 
     Args:
         pdf: The open PDF document.
@@ -1210,7 +959,7 @@ def _apply_single_replacement(
         resolver: FontResolver for the match's font.
         width_cache: Glyph width cache (mutated on eviction).
         resolver_cache: Font resolver cache (mutated on eviction).
-        dry_run: If True, skip actual modifications.
+        rewrap: Words may move to the next line when theirs is full.
 
     Returns:
         Tuple of (EditResult, FontResolver). The resolver may be refreshed
@@ -1396,17 +1145,6 @@ def _apply_single_replacement(
 
     byte_width = resolver.byte_width
 
-    # Detect ligature CIDs: when a single CID decodes to multiple Unicode
-    # characters (e.g., "tf" ligature), the sub-characters share the same
-    # (operator_index, tj_fragment_index, byte_position).  The splice path
-    # assumes 1 char = 1 CID slot and would overwrite the same position
-    # twice, losing a character.  Force the rebuild path in that case.
-    cid_slots = len(
-        {(ch.operator_index, ch.tj_fragment_index, ch.byte_position) for ch in match.characters}
-    )
-    has_ligatures = cid_slots != len(match.matched_text)
-    same_length = (not has_ligatures) and len(new_text) == len(match.matched_text)
-
     # Group match characters by operator_index
     chars_by_op: dict[int, list[TextCharacter]] = defaultdict(list)
     for ch in match.characters:
@@ -1440,258 +1178,52 @@ def _apply_single_replacement(
                 )
     inline_image_present = is_deletion and _inline_image_in_span(ops, match.operator_refs)
 
-    # Build a map: for each operator, which replacement characters go there
-    op_replacement_map: dict[int, str] = {}
-    sorted_ops = sorted(chars_by_op.keys())
-    if len(new_text) == len(match.matched_text):
-        # Same char count: distribute by character count per operator
-        idx = 0
-        for op_idx in sorted_ops:
-            n = len(chars_by_op[op_idx])
-            op_replacement_map[op_idx] = new_text[idx : idx + n]
-            idx += n
-    elif sorted_ops:
-        # Different length: distribute proportionally by original char count
-        total_orig_chars = sum(len(chars_by_op[op]) for op in sorted_ops)
-        idx = 0
-        for i, op_idx in enumerate(sorted_ops):
-            n = len(chars_by_op[op_idx])
-            if i < len(sorted_ops) - 1:
-                share = round(len(new_text) * n / total_orig_chars) if total_orig_chars > 0 else 0
-            else:
-                share = len(new_text) - idx  # last op gets remainder
-            op_replacement_map[op_idx] = new_text[idx : idx + share]
-            idx += share
-
-    # Merge narrow operators (1-2 chars) into adjacent wide operators.
-    # Narrow operators (em-dashes, spaces, hyphens, "| ") have fixed Tm positions
-    # sized for the original character(s). When replacement text assigns different
-    # characters to that slot, the inter-operator gap causes visible artifacts.
-    # Merging lets the wide operator's text flow naturally past its boundary
-    # (PDF does not clip text at operator boundaries).
-    _MERGE_THRESHOLD = 2  # merge operators with <= this many chars
-    merged_width_bonus: dict[int, float] = {}
-    if len(sorted_ops) > 1:
-        last_multi: int | None = None
-        deferred: list[int] = []
-        for op_idx in sorted_ops:
-            n = len(chars_by_op[op_idx])
-            if n > _MERGE_THRESHOLD:
-                # Absorb any deferred leading single-char ops (prepend)
-                if deferred:
-                    prefix = "".join(op_replacement_map.get(s, "") for s in deferred)
-                    op_replacement_map[op_idx] = prefix + op_replacement_map.get(op_idx, "")
-                    for s in deferred:
-                        bonus = sum(ch.width for ch in chars_by_op[s])
-                        merged_width_bonus[op_idx] = merged_width_bonus.get(op_idx, 0.0) + bonus
-                        op_replacement_map[s] = ""
-                    deferred = []
-                last_multi = op_idx
-            elif n <= _MERGE_THRESHOLD and last_multi is not None:
-                # Append to preceding wide operator
-                op_replacement_map[last_multi] += op_replacement_map.get(op_idx, "")
-                bonus = sum(ch.width for ch in chars_by_op[op_idx])
-                merged_width_bonus[last_multi] = merged_width_bonus.get(last_multi, 0.0) + bonus
-                op_replacement_map[op_idx] = ""
-            elif n <= _MERGE_THRESHOLD:
-                deferred.append(op_idx)
-
-        # All-narrow fallback (ARY-276): if the match consists entirely of
-        # narrow operators with no wide anchor to merge into, collapse
-        # everything into the first operator.  Word and Chrome emit large-
-        # font titles as per-glyph Tm+Tj operator pairs — each individual
-        # Tm is sized for the original glyph advance, so leaving those
-        # operators independent creates visible gaps between rendered
-        # character clusters after replacement.  Routing the entire match
-        # through one anchor lets PDF text flow past the original operator
-        # boundaries (text is not clipped by operator boundaries), and the
-        # cleared non-anchor operators render against their original Tm
-        # positions with empty strings — harmless.
-        if deferred and last_multi is None and len(deferred) >= 2:
-            anchor = deferred[0]
-            # Compute the full visual span from the anchor's first char to
-            # the last matched char so _encode_with_kerning gets the
-            # correct target width (sum of per-op glyph widths alone
-            # misses the inter-operator Tm spacing that positions them).
-            first_ch = chars_by_op[anchor][0]
-            last_op = deferred[-1]
-            last_ch = chars_by_op[last_op][-1]
-            full_span = (last_ch.page_x + last_ch.width) - first_ch.page_x
-            anchor_width = sum(ch.width for ch in chars_by_op[anchor])
-            for s in deferred[1:]:
-                op_replacement_map[anchor] = op_replacement_map.get(
-                    anchor, ""
-                ) + op_replacement_map.get(s, "")
-                op_replacement_map[s] = ""
-            merged_width_bonus[anchor] = max(0.0, full_span - anchor_width)
-
-    # For merged operators, compute the target width as the Tm gap to the next
-    # non-empty operator.  sum(ch.width) misses inter-operator spacing that the
-    # original Tm positions encode.  Using the Tm gap ensures the replacement
-    # text fills exactly the visual space between operators.
-    active_ops = sorted(op_idx for op_idx in chars_by_op if op_replacement_map.get(op_idx, ""))
-
-    # v0.1.3 (Phase 2): collect (tz_factor, degradation) per op for the
-    # Tz post-pass below. The kerning loop runs in both dry_run and
-    # non-dry-run paths because design doc §4c locks degradations parity:
-    # dry_run=True must produce the same Degradation list as dry_run=False
-    # for the same input. Ops mutation is invisible in dry_run (the save
-    # is skipped further up the call chain).
-    op_tz_factors: dict[int, float] = {}
-    kerning_degradations: list[Degradation] = []
     # B.9 (INV-B-9): collect every source substring that encode() collapsed
-    # into a ligature CID (mandatory always, opted-in discretionary). The
-    # collapse decision is a pure function of the input text + font and is
-    # computed in BOTH the dry_run and non-dry-run passes (this loop runs in
-    # both), so the resulting ligature_substituted Degradation has dry_run
-    # parity. Empty on the default typed-separate path.
+    # into a ligature CID (mandatory always, opted-in discretionary). Empty on
+    # the default typed-separate path.
     ligature_observed: list[str] = []
-
-    for op_idx in sorted(chars_by_op.keys()):
-        inst = ops[op_idx]
-        op_str = str(inst.operator) if hasattr(inst, "operator") else str(inst[1])
-        op_chars = chars_by_op[op_idx]
-        replacement_text = op_replacement_map.get(op_idx, "")
-        # Per-operator same_length: merged operators have more chars than
-        # original, so they must use the rebuild path with kerning
-        op_same_length = same_length and len(replacement_text) == len(op_chars)
-
-        # Compute width_bonus: use Tm position gap for merged operators
-        wb = 0.0
-        if op_idx in merged_width_bonus and replacement_text:
-            # Find the next non-empty operator's first character position
-            active_pos = active_ops.index(op_idx) if op_idx in active_ops else -1
-            if active_pos >= 0 and active_pos + 1 < len(active_ops):
-                next_op = active_ops[active_pos + 1]
-                next_chars = chars_by_op[next_op]
-                if next_chars and op_chars:
-                    first_x = op_chars[0].page_x
-                    next_x = next_chars[0].page_x
-                    glyph_width = sum(ch.width for ch in op_chars)
-                    wb = max(0.0, (next_x - first_x) - glyph_width)
-            if wb == 0.0:
-                wb = merged_width_bonus[op_idx]
-
-        op_tz: float | None = None
-        op_deg: Degradation | None = None
-        if op_str in ("TJ",):
-            op_tz, op_deg = _modify_tj_operator(
-                ops,
-                op_idx,
-                op_chars,
-                replacement_text,
-                resolver,
-                byte_width,
-                op_same_length,
-                width_cache=width_cache,
-                page=page,
-                font_name=match.characters[0].font_name,
-                font_size=match.characters[0].font_size,
-                width_bonus=wb,
-                observed=ligature_observed,
-            )
-        elif op_str in ("Tj", "'"):
-            op_tz, op_deg = _modify_tj_single_operator(
-                ops,
-                op_idx,
-                op_chars,
-                replacement_text,
-                resolver,
-                byte_width,
-                op_same_length,
-                width_cache=width_cache,
-                page=page,
-                font_name=match.characters[0].font_name,
-                font_size=match.characters[0].font_size,
-                width_bonus=wb,
-                observed=ligature_observed,
-            )
-
-        if op_tz is not None:
-            op_tz_factors[op_idx] = op_tz
-        if op_deg is not None:
-            kerning_degradations.append(op_deg)
-
-    # Tz post-pass: wrap each affected op_idx with `Tz <factor>` ... `Tz 100`.
-    # Iterate in REVERSE op_idx order so the .insert() calls don't shift
-    # indices we still have to process. Only mutate when not dry_run; the
-    # degradations themselves were already collected above.
-    if not dry_run and op_tz_factors:
-        tz_op = pikepdf.Operator("Tz")
-        for op_idx in sorted(op_tz_factors.keys(), reverse=True):
-            tz_factor = op_tz_factors[op_idx]
-            ops.insert(op_idx + 1, ([100], tz_op))
-            ops.insert(op_idx, ([round(tz_factor, 3)], tz_op))
-
-    # Calculate widths
-    old_width = sum(ch.width for ch in match.characters)
-    new_width = _calculate_new_width(
-        new_text,
-        page,
-        match.characters[0].font_name,
-        match.characters[0].font_size,
-        resolver,
-        width_cache,
-    )
-    width_delta = new_width - old_width
-
-    # Adjust subsequent positioning if needed.
-    #
-    # POS-GATE: the horizontal width-delta compensation only maps 1:1 to a
-    # page-space shift when the edited run's governing text matrix is
-    # axis-aligned (identity linear part). Under a rotated/sheared matrix the
-    # shift is on the wrong axis and silently mis-places the trailing text;
-    # we skip it and surface a typed positioning_adjustment_skipped
-    # Degradation instead. Design-doc §4c locks dry_run/non-dry-run
-    # degradation PARITY, so the gate DECISION + Degradation are computed in
-    # BOTH paths (mirroring the _kerning_decision pattern); only the ops
-    # mutation in _adjust_subsequent_positioning stays gated on `not dry_run`.
+    kerning_degradations: list[Degradation] = []
     positioning_degradations: list[Degradation] = []
-    if abs(width_delta) > 0.5:
-        linear = _governing_tm_linear(ops, min(match.operator_refs))
-        if linear is None:
-            # No governing Tm before BT — text matrix is the BT-reset
-            # identity, i.e. axis-aligned.
-            is_axis_aligned = True
-            tm_a, tm_b, tm_c, tm_d = 1.0, 0.0, 0.0, 1.0
-        else:
-            tm_a, tm_b, tm_c, tm_d = linear
-            is_axis_aligned = _matrix_is_axis_aligned(tm_a, tm_b, tm_c, tm_d)
-
-        pos_deg = _positioning_decision(is_axis_aligned, tm_a, tm_b, tm_c, tm_d, width_delta)
-        if pos_deg is not None:
-            positioning_degradations.append(pos_deg)
-
+    rewrapped = False
+    if is_deletion:
         # B.11 / INV-B-10: a FULL DELETION leaves the trailing text at its
-        # ABSOLUTE position (no gap-collapse / no reclaim). The empty show-text
-        # operand advances the text cursor by ZERO, and a following relative
-        # `Td` is line-matrix-relative (NOT cursor-relative), so trailing
-        # same-line text already lands at its original x WITHOUT compensation.
-        # Applying the replacement-era `-width_delta` here would shove it RIGHT
-        # by the deleted run's advance (the empirically-confirmed mis-shift).
-        # So decline the horizontal compensation for the deletion case on the
-        # axis-aligned path; the non-axis-aligned path keeps emitting
-        # positioning_adjustment_skipped via _positioning_decision above.
-        if not dry_run and not is_deletion:
-            last_op_idx = max(match.operator_refs)
-            match_y = match.characters[0].page_y
-            _adjust_subsequent_positioning(
-                ops,
-                last_op_idx,
-                width_delta,
-                match_y,
-                match.characters[0].font_size,
-                is_axis_aligned=is_axis_aligned,
-            )
+        # ABSOLUTE position (no gap-collapse / no reclaim); only text that
+        # follows the cursor inside the same operator closes up.
+        for op_idx in sorted(chars_by_op):
+            _delete_from_operator(ops, op_idx, chars_by_op[op_idx], byte_width)
+        new_right = match.bounding_box[0]
+        old_width = sum(ch.width for ch in match.characters)
+        frame = text_frame(ops, min(match.operator_refs))
+        if not frame.upright and old_width > 0.5:
+            positioning_degradations.append(_positioning_skipped(frame.linear, -old_width))
+    else:
+        placed = place_text(
+            ops,
+            page,
+            match.characters,
+            new_text,
+            resolver,
+            width_cache,
+            resolver_cache,
+            rewrap_allowed=rewrap,
+            observed=ligature_observed,
+        )
+        new_right, rewrapped = placed.right, placed.rewrapped
+        if placed.squeeze is not None:
+            _, squeezed = _kerning_decision(placed.squeeze)
+            if squeezed is not None:
+                kerning_degradations.append(squeezed)
+        width_delta = placed.new_width - placed.old_width
+        if placed.rotated is not None and abs(width_delta) > 0.5:
+            positioning_degradations.append(_positioning_skipped(placed.rotated, width_delta))
 
     # Overflow detection
     page_width = float(page.MediaBox[2]) if page.MediaBox else 612.0
-    overflow = (match.bounding_box[0] + new_width) > page_width
+    overflow = not rewrapped and new_right > page_width
 
     # IMP-2: emit a typed Degradation when horizontal overflow is
-    # detected. Tz post-pass (above) and _adjust_subsequent_positioning
-    # already attempted to compress the layout; reaching this branch
-    # means the page edge clamps the visible result. `overflow_shift_clamped`
+    # detected: at its natural width the new text would run off the page, so
+    # place_text squeezed it to end inside. `overflow_shift_clamped`
     # is the closest match in the locked 12-kind enumeration (no
     # horizontal-overflow-specific kind exists; structural.replace_block
     # uses the same kind for analogous "shift was applied but bounded"
@@ -1702,8 +1234,7 @@ def _apply_single_replacement(
             Degradation(
                 kind="overflow_shift_clamped",
                 detail=(
-                    f"horizontal,page_width={page_width:.1f}pt,"
-                    f"replacement_right={(match.bounding_box[0] + new_width):.1f}pt"
+                    f"horizontal,page_width={page_width:.1f}pt,replacement_right={new_right:.1f}pt"
                 ),
                 severity="warning",
             )
@@ -1752,9 +1283,7 @@ def _apply_single_replacement(
     deletion_degradations: list[Degradation] = []
     success = True
     if is_deletion:
-        if _deletion_residue_proven(
-            ops, chars_by_op, op_replacement_map, matched_cid_bytes, original_operand_bytes
-        ):
+        if _deletion_residue_proven(ops, chars_by_op, matched_cid_bytes, original_operand_bytes):
             success = False
             deletion_degradations.append(
                 Degradation(
@@ -1781,7 +1310,7 @@ def _apply_single_replacement(
             # INV-C-4: surface the metric-equivalent name (if any).
             font_substituted=substitution_log[0] if substitution_log else None,
             overflow_detected=overflow,
-            reflow_applied=False,
+            reflow_applied=rewrapped,
             # Audit-bundle finding #3: glyphs_missing reflects pre-extension
             # state (what TRIGGERED the extension), even after extension
             # successfully fills the gap. Empty when no extension ran.
@@ -1798,168 +1327,30 @@ def _apply_single_replacement(
     ), resolver
 
 
-def _modify_tj_operator(
-    ops: _Ops,
-    op_idx: int,
-    op_chars: list[TextCharacter],
-    replacement_text: str,
-    resolver: FontResolver,
-    byte_width: int,
-    same_length: bool,
-    width_cache: GlyphWidthCache | None = None,
-    page: pikepdf.Page | None = None,
-    font_name: str | None = None,
-    font_size: float | None = None,
-    width_bonus: float = 0.0,
-    observed: list[str] | None = None,
-) -> tuple[float | None, Degradation | None]:
-    """Modify a TJ operator's array to apply replacement text.
+def _delete_from_operator(
+    ops: _Ops, op_idx: int, op_chars: list[TextCharacter], byte_width: int
+) -> None:
+    """Take the matched characters out of a show operator, keeping the operator.
 
-    Returns ``(tz_factor, degradation)`` for the caller to wrap the
-    operator with PDF ``Tz`` operators (in a separate post-pass to keep
-    operator-index stability across multiple edits) and to plumb the
-    Degradation up through the FidelityReport. Both fields are ``None``
-    when no kerning/scaling was applied (e.g., same-length path).
+    The slot stays, with an emptied operand if need be: removing it would shift
+    the indices of matches still to come (INV-B-10, INV-B-11).
     """
     inst = ops[op_idx]
-    operands = inst.operands if hasattr(inst, "operands") else inst[0]
+    operands = list(inst.operands if hasattr(inst, "operands") else inst[0])
     operator = inst.operator if hasattr(inst, "operator") else inst[1]
-    tj_items = list(operands[0])
-
-    if same_length and replacement_text:
-        # Same-length: splice bytes per fragment, preserving kerning
-        chars_by_frag: dict[int, list[tuple[TextCharacter, str]]] = defaultdict(list)
-        for i, ch in enumerate(op_chars):
-            if ch.tj_fragment_index is not None:
-                chars_by_frag[ch.tj_fragment_index].append((ch, replacement_text[i]))
-
-        for frag_idx, char_pairs in chars_by_frag.items():
-            arr_idx = _nth_string_index(tj_items, frag_idx)
-            raw = bytes(tj_items[arr_idx])
-            replacements: list[tuple[int, bytes]] = []
-            for ch, new_char in char_pairs:
-                encoded_char = resolver.encode(new_char)
-                replacements.append((ch.byte_position, encoded_char))
-            new_raw = _splice_bytes(raw, replacements, byte_width)
-            tj_items[arr_idx] = pikepdf.String(new_raw)
-
-        ops[op_idx] = ([pikepdf.Array(tj_items)], operator)
-        return None, None
-    else:
-        # Different-length or empty: rebuild the TJ array, applying Tz scaling
-        # if the replacement width differs materially from the original.
-        tz_factor: float | None = None
-        degradation: Degradation | None = None
-        if (
-            replacement_text
-            and width_cache is not None
-            and page is not None
-            and font_name
-            and font_size
-        ):
-            op_original_width = sum(ch.width for ch in op_chars) + width_bonus
-            enc = _encode_with_kerning(
-                replacement_text,
-                op_original_width,
-                font_size,
-                resolver,
-                width_cache,
-                page,
-                font_name,
-                observed=observed,
-            )
-            replacement_items = enc.tj_items
-            tz_factor = enc.tz_factor
-            degradation = enc.degradation
-        elif replacement_text:
-            replacement_items = [
-                pikepdf.String(resolver.encode(replacement_text, _observed=observed))
-            ]
-        else:
-            replacement_items = []
+    if _op_str(inst) == "TJ":
         # B.11 / INV-B-10: thread the EXACT Identity-H byte width (2) so the
         # shared-fragment suffix boundary is CID-exact; the simple-font path
-        # (byte_width == 1) passes 0 to keep the pre-B.11 _infer_byte_width
-        # heuristic byte-for-byte.
+        # (byte_width == 1) passes 0 to keep the _infer_byte_width heuristic.
         rebuild_bw = byte_width if byte_width == 2 else 0
-        new_array = _rebuild_tj_array(tj_items, op_chars, replacement_items, rebuild_bw)
-        ops[op_idx] = ([new_array], operator)
-        return tz_factor, degradation
-
-
-def _modify_tj_single_operator(
-    ops: _Ops,
-    op_idx: int,
-    op_chars: list[TextCharacter],
-    replacement_text: str,
-    resolver: FontResolver,
-    byte_width: int,
-    same_length: bool,
-    width_cache: GlyphWidthCache | None = None,
-    page: pikepdf.Page | None = None,
-    font_name: str | None = None,
-    font_size: float | None = None,
-    width_bonus: float = 0.0,
-    observed: list[str] | None = None,
-) -> tuple[float | None, Degradation | None]:
-    """Modify a Tj (or ') operator's string to apply replacement text.
-
-    Returns ``(tz_factor, degradation)`` — see ``_modify_tj_operator``.
-    """
-    inst = ops[op_idx]
-    operands = inst.operands if hasattr(inst, "operands") else inst[0]
-    operator = inst.operator if hasattr(inst, "operator") else inst[1]
-    raw = bytes(operands[0])
-
-    if same_length and replacement_text:
-        # Splice bytes at each character's byte_position
-        replacements: list[tuple[int, bytes]] = []
-        for i, ch in enumerate(op_chars):
-            encoded_char = resolver.encode(replacement_text[i])
-            replacements.append((ch.byte_position, encoded_char))
-        new_raw = _splice_bytes(raw, replacements, byte_width)
-        ops[op_idx] = ([pikepdf.String(new_raw)], operator)
-        return None, None
-    elif replacement_text:
-        # Different-length: use Tz scaling if available, convert to TJ
-        if width_cache is not None and page is not None and font_name and font_size:
-            min_pos = min(ch.byte_position for ch in op_chars)
-            max_pos = max(ch.byte_position for ch in op_chars) + byte_width
-            prefix_bytes = raw[:min_pos]
-            suffix_bytes = raw[max_pos:]
-            op_original_width = sum(ch.width for ch in op_chars) + width_bonus
-            enc = _encode_with_kerning(
-                replacement_text,
-                op_original_width,
-                font_size,
-                resolver,
-                width_cache,
-                page,
-                font_name,
-                observed=observed,
-            )
-            tj_items: list[object] = []
-            if prefix_bytes:
-                tj_items.append(pikepdf.String(prefix_bytes))
-            tj_items.extend(enc.tj_items)
-            if suffix_bytes:
-                tj_items.append(pikepdf.String(suffix_bytes))
-            ops[op_idx] = ([pikepdf.Array(tj_items)], pikepdf.Operator("TJ"))
-            return enc.tz_factor, enc.degradation
-        else:
-            min_pos = min(ch.byte_position for ch in op_chars)
-            max_pos = max(ch.byte_position for ch in op_chars) + byte_width
-            encoded = resolver.encode(replacement_text, _observed=observed)
-            new_raw = raw[:min_pos] + encoded + raw[max_pos:]
-            ops[op_idx] = ([pikepdf.String(new_raw)], operator)
-            return None, None
+        operands[0] = _rebuild_tj_array(list(operands[0]), op_chars, [], rebuild_bw)
     else:
-        # Empty replacement: remove matched bytes
-        min_pos = min(ch.byte_position for ch in op_chars)
-        max_pos = max(ch.byte_position for ch in op_chars) + byte_width
-        new_raw = raw[:min_pos] + raw[max_pos:]
-        ops[op_idx] = ([pikepdf.String(new_raw)], operator)
-        return None, None
+        # Tj, ' and " all end in the string they show.
+        raw = bytes(operands[-1])
+        start = min(ch.byte_position for ch in op_chars)
+        stop = max(ch.byte_position for ch in op_chars) + byte_width
+        operands[-1] = pikepdf.String(raw[:start] + raw[stop:])
+    ops[op_idx] = (operands, operator)
 
 
 # ── Public API ──────────────────────────────────────────────────────────
@@ -2038,22 +1429,9 @@ def replace(
         # Check if reflow is needed: replacement wider than original
         if reflow:
             try:
-                old_width = sum(ch.width for ch in match.characters)
-                new_width = _calculate_new_width(
-                    new_text,
-                    page,
-                    font_name,
-                    match.characters[0].font_size,
-                    resolver,
-                    width_cache,
+                needs_reflow = _needs_reflow(
+                    ops, page, match, new_text, resolver, width_cache, resolver_cache
                 )
-                # Only reflow if meaningfully wider (>1pt avoids trivial diffs).
-                # INV-G-11: a byte-stable (same-length, non-ligature) edit has no
-                # length change and MUST take the in-place splice path even when the
-                # same-count glyphs are wider — _is_shifting gates the width check so
-                # the byte-stable case routes to the clean splice (POS-GATE handles
-                # any trailing same-line shift), never a whole-paragraph re-wrap.
-                needs_reflow = _is_shifting(match, new_text) and new_width > old_width + 1.0
             except (KeyError, EncodingError, FontNotFoundError):
                 # Encoding failure (KeyError from resolver.encode when the
                 # replacement needs glyphs outside the embedded subset) or
@@ -2129,7 +1507,7 @@ def replace(
             resolver,
             width_cache,
             resolver_cache,
-            dry_run,
+            rewrap=reflow,
         )
 
         # v0.1.3 Phase 6: surface reflow abort if reflow was attempted
@@ -2148,7 +1526,7 @@ def replace(
             )
 
         if result.success and not dry_run:
-            new_stream = _unparse_content_stream(ops, context="surgeon.replace")
+            new_stream = _unparse_content_stream(expand(ops), context="surgeon.replace")
             page.Contents = pdf.make_stream(new_stream)
             simple_lin_log: list[str] = []
             simple_enc_log: list[str] = []
@@ -2169,6 +1547,42 @@ def replace(
         pdf.close()
 
 
+def _needs_reflow(
+    ops: _Ops,
+    page: pikepdf.Page,
+    match: TextMatch,
+    new_text: str,
+    resolver: FontResolver,
+    width_cache: GlyphWidthCache,
+    resolver_cache: FontResolverCache,
+) -> bool:
+    """True when a longer text should go to ``reflow_paragraph``.
+
+    INV-G-11: a byte-stable (same-length, non-ligature) edit never does, even
+    when its glyphs are wider. Neither does text that fits on its line, nor text
+    on a page that is scaled, flipped or shifted (every file Chrome prints):
+    ``reflow_paragraph`` writes page coordinates, which mean another place
+    there, so ``place_text`` carries words over on such pages. Text that is
+    truly rotated still goes there, to be refused (INV-B-8).
+
+    Raises:
+        KeyError: When the font cannot encode ``new_text`` as it is.
+    """
+    first = match.characters[0]
+    new_width = _calculate_new_width(
+        new_text, page, first.font_name, first.font_size * first.x_scale, resolver, width_cache
+    )
+    growth = new_width - sum(ch.width for ch in match.characters)
+    if not _is_shifting(match, new_text) or growth <= 1.0:
+        return False
+    frame = text_frame(ops, min(match.operator_refs))
+    if not frame.upright:
+        return True
+    return frame.neutral and not line_has_room(
+        ops, page, match.characters, growth, resolver, width_cache, resolver_cache
+    )
+
+
 def _try_reflow_match(
     pdf: pikepdf.Pdf,
     page: pikepdf.Page,
@@ -2177,26 +1591,19 @@ def _try_reflow_match(
     new_text: str,
     resolver_cache: FontResolverCache,
     width_cache: GlyphWidthCache,
+    ops: _Ops,
 ) -> EditResult | None:
-    """Attempt reflow for a single match.  Returns EditResult on success, None on failure."""
+    """Attempt reflow for a single match.  Returns EditResult on success, None on failure.
+
+    ``ops`` is the page as edited so far. Re-wrapping reads the page itself, so
+    those edits are written to it first; otherwise they would be lost while
+    their results still said they succeeded.
+    """
     try:
         font_name = match.characters[0].font_name
         resolver = _get_font_resolver(page, font_name, resolver_cache)
-        old_width = sum(ch.width for ch in match.characters)
-        new_width = _calculate_new_width(
-            new_text,
-            page,
-            font_name,
-            match.characters[0].font_size,
-            resolver,
-            width_cache,
-        )
-        # INV-G-11: a byte-stable (same-length, non-ligature) edit must take the
-        # in-place splice path even when the same-count glyphs are wider — never a
-        # whole-paragraph re-wrap; the clean splice handles it (POS-GATE shifts any
-        # trailing same-line text).
-        if not _is_shifting(match, new_text) or new_width <= old_width + 1.0:
-            return None  # byte-stable, or not meaningfully wider
+        if not _needs_reflow(ops, page, match, new_text, resolver, width_cache, resolver_cache):
+            return None
 
         from pdf_edit_engine.locator import _build_index
         from pdf_edit_engine.reflow import (
@@ -2205,6 +1612,9 @@ def _try_reflow_match(
             reflow_paragraph,
         )
 
+        page.Contents = pdf.make_stream(
+            _unparse_content_stream(expand(ops), context="surgeon.reflow")
+        )
         elements = _build_index(page, page_num)
         paragraphs = _detect_paragraphs_from_index(elements)
         para = find_paragraph_for_match(paragraphs, match)
@@ -2288,7 +1698,7 @@ def replace_all(
             # Sort matches in reverse operator order to preserve indices
             page_matches = sorted(
                 matches_by_page[page_num],
-                key=lambda m: max(m.operator_refs),
+                key=_stream_position,
                 reverse=True,
             )
 
@@ -2318,6 +1728,7 @@ def replace_all(
                         replacement,
                         resolver_cache,
                         width_cache,
+                        ops,
                     )
                     if reflow_result is not None:
                         page_results.append(reflow_result)
@@ -2337,7 +1748,7 @@ def replace_all(
                         resolver,
                         width_cache,
                         resolver_cache,
-                        dry_run,
+                        rewrap=reflow,
                     )
                 except OperatorError:
                     result = EditResult(
@@ -2354,7 +1765,7 @@ def replace_all(
 
             # Write modified content stream for this page
             if simple_success and not dry_run:
-                new_stream = _unparse_content_stream(ops, context="surgeon.replace_all")
+                new_stream = _unparse_content_stream(expand(ops), context="surgeon.replace_all")
                 page.Contents = pdf.make_stream(new_stream)
 
             # Reverse back to original order (we processed in reverse)
@@ -2496,7 +1907,7 @@ def batch_replace(
                 # Attempt reflow for the first qualifying match per page
                 if reflow and not dry_run and not page_reflowed:
                     reflow_result = _try_reflow_match(
-                        pdf, page, page_num, m, repl, resolver_cache, width_cache
+                        pdf, page, page_num, m, repl, resolver_cache, width_cache, ops
                     )
                     if reflow_result is not None:
                         edit_results[edit_idx].append(reflow_result)
@@ -2517,7 +1928,7 @@ def batch_replace(
                         resolver,
                         width_cache,
                         resolver_cache,
-                        dry_run,
+                        rewrap=reflow,
                     )
                 except OperatorError:
                     result = EditResult(
@@ -2538,7 +1949,7 @@ def batch_replace(
                     page_changed = True
 
             if page_changed and not dry_run:
-                new_stream = _unparse_content_stream(ops, context="surgeon.batch_replace")
+                new_stream = _unparse_content_stream(expand(ops), context="surgeon.batch_replace")
                 page.Contents = pdf.make_stream(new_stream)
 
         lin_log: list[str] = []
