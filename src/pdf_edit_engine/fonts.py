@@ -1096,10 +1096,39 @@ def _pad_glyph_order(embedded: TTFont, target_length: int) -> None:
     embedded["maxp"].numGlyphs = len(embedded.getGlyphOrder())
 
 
+def _same_shape(embedded: TTFont, system: TTFont, glyph_name: str) -> bool:
+    """True when ``embedded`` has a glyph of this name with the outline ``system`` gives it.
+
+    The name alone proves nothing. A subset that keeps glyph numbers (Chrome's
+    does) keeps dropped glyphs by name without their outline, and a look-alike
+    font may use the same name for another glyph.
+    """
+    from fontTools.pens.recordingPen import DecomposingRecordingPen  # type: ignore[import-untyped]
+
+    if glyph_name not in embedded.getGlyphOrder():
+        return False
+    outlines = []
+    for font in (embedded, system):
+        pen = DecomposingRecordingPen(font.getGlyphSet())
+        font.getGlyphSet()[glyph_name].draw(pen)
+        outlines.append(pen.value)
+    return bool(outlines[0] == outlines[1])
+
+
+def _free_glyph_name(embedded: TTFont, glyph_name: str) -> str:
+    """``glyph_name``, or a variant of it when the font uses that name already."""
+    taken = set(embedded.getGlyphOrder())
+    name, n = glyph_name, 1
+    while name in taken:
+        name, n = f"{glyph_name}.added{n}", n + 1
+    return name
+
+
 def _append_glyph_to_font(
     embedded: TTFont,
     system: TTFont,
     glyph_name: str,
+    renamed: dict[str, str],
 ) -> int:
     """Append a single glyph (by name) from system to embedded at a fresh GID.
 
@@ -1113,6 +1142,9 @@ def _append_glyph_to_font(
         embedded: Destination TTFont.
         system: Source TTFont.
         glyph_name: Glyph name to copy (must exist in system["glyf"]).
+        renamed: Names, by their name in ``system``, of the glyphs added so far.
+            The parts of a composite are looked up in it, and the name this
+            glyph gets is added to it.
 
     Returns:
         The new GID assigned in embedded.
@@ -1122,17 +1154,21 @@ def _append_glyph_to_font(
     system_glyph = system["glyf"][glyph_name]
     new_glyph = copy.deepcopy(system_glyph)
     _strip_glyph_hinting(new_glyph)
+    if new_glyph.isComposite():
+        for component in new_glyph.components:
+            component.glyphName = renamed.get(component.glyphName, component.glyphName)
+    new_name = renamed[glyph_name] = _free_glyph_name(embedded, glyph_name)
 
     # Assigning to glyf[name] auto-appends the name to the glyph order
     # when the name is new. hmtx assignment does not.
-    embedded["glyf"][glyph_name] = new_glyph
+    embedded["glyf"][new_name] = new_glyph
 
     advance, lsb = system["hmtx"][glyph_name]
-    embedded["hmtx"][glyph_name] = (advance, lsb)
+    embedded["hmtx"][new_name] = (advance, lsb)
 
     order = list(embedded.getGlyphOrder())
     embedded["maxp"].numGlyphs = len(order)
-    return order.index(glyph_name)
+    return order.index(new_name)
 
 
 def _inject_glyph_in_place(
@@ -1191,19 +1227,20 @@ def _inject_glyph_in_place(
 
     # Recursively inject composite components (leaves first)
     components = _collect_component_names(system_glyph, system)
+    renamed: dict[str, str] = {}
     for comp_name in components:
-        if comp_name in list(embedded.getGlyphOrder()):
+        if _same_shape(embedded, system, comp_name):
             continue
         if comp_name not in system["glyf"].glyphs:
             raise FontNotFoundError(f"composite component {comp_name!r} missing from system font")
-        _append_glyph_to_font(embedded, system, comp_name)
+        _append_glyph_to_font(embedded, system, comp_name, renamed)
 
-    # Inject the top-level glyph (caller ensures it is not already present)
-    if glyph_name in list(embedded.getGlyphOrder()):
-        # Glyph name already in embedded font; just update cmap below
+    # Inject the top-level glyph, unless the font has it and only its cmap does not
+    if _same_shape(embedded, system, glyph_name):
         new_gid = list(embedded.getGlyphOrder()).index(glyph_name)
     else:
-        new_gid = _append_glyph_to_font(embedded, system, glyph_name)
+        new_gid = _append_glyph_to_font(embedded, system, glyph_name, renamed)
+        glyph_name = renamed[glyph_name]
 
     # Update embedded cmap: Unicode -> glyph name (BMP Unicode table preferred)
     updated = False
