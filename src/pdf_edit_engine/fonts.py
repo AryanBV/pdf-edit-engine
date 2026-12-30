@@ -375,8 +375,8 @@ def _cff_has_codepoint(
         if hasattr(top_dict, "ROS"):
             # CID-keyed: resolve codepoint → CID via /ToUnicode, then check
             # the cidNNNNN name is in the charset.
-            reverse = {ord(u): cid for cid, u in _parse_existing_tounicode(font_dict).items()}
-            cid = reverse.get(codepoint)
+            reverse = {u: cid for cid, u in _parse_existing_tounicode(font_dict).items()}
+            cid = reverse.get(chr(codepoint))
             if cid is None:
                 return False  # no embedded CID assigned this codepoint
             return f"cid{cid:05d}" in charset
@@ -2258,14 +2258,14 @@ def _extend_cff_tier(
             # embedded charset's own CIDs; min_cid threads the /ToUnicode floor
             # so a new glyph clears BOTH (mirrors the glyf path, INV-C-12).
             existing_tounicode = _parse_existing_tounicode(font_dict)
-            reverse = {ord(u): cid for cid, u in existing_tounicode.items()}
+            reverse = {u: cid for cid, u in existing_tounicode.items()}
             min_cid = max(existing_tounicode.keys(), default=-1) + 1
 
             for ch in additional_chars:
                 cp = ord(ch)
                 # Skip chars already covered by the embedded CFF charset (a
                 # codepoint whose CID's cidNNNNN name is already present).
-                existing_cid = reverse.get(cp)
+                existing_cid = reverse.get(ch)
                 e_cff = embedded["CFF "].cff
                 e_charset = list(e_cff[e_cff.fontNames[0]].charset)
                 if existing_cid is not None and f"cid{existing_cid:05d}" in e_charset:
