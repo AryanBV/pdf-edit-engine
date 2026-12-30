@@ -898,6 +898,15 @@ def test_reportlab_text_that_fits_stays_on_its_line(letter: Path, out: Path) -> 
         assert rows(out) == [row.replace(old, new) for row in before]
         unchanged_except(letter, out, old)
         assert_natural(letter, out, new)
+    # A cell too full for its column is set tighter; the rows of the table stay.
+    assert edit(letter, out, "Kochi", "Kochi, Marine Drive, the old lighthouse") == [
+        "kerning_compressed"
+    ]
+    unchanged_except(letter, out, "Kochi")
+    for cell in ("Tea cups", "18,000"):
+        assert span(line_of(out, cell), cell) == pytest.approx(
+            span(line_of(letter, cell), cell), abs=TOLERANCE
+        )
     edit(letter, out, "Order 4521", "Order 4521, second part")
     left, right = span(line_of(out, "second"), "Order 4521, second part")
     assert (left + right) / 2 == pytest.approx(210, abs=TOLERANCE)

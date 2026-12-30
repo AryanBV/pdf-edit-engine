@@ -32,7 +32,7 @@ from pdf_edit_engine.models import (
     TextMatch,
 )
 from pdf_edit_engine.pagetext import Bundle, expand, text_frame
-from pdf_edit_engine.placement import delete_text, line_has_room, place_text
+from pdf_edit_engine.placement import delete_text, place_text, stays_on_its_line
 from pdf_edit_engine.widths import GlyphWidthCache
 
 logger = logging.getLogger(__name__)
@@ -1188,6 +1188,7 @@ def _needs_reflow(
 
     INV-G-11: a byte-stable (same-length, non-ligature) edit never does, even
     when its glyphs are wider. Neither does text that fits on its line, nor text
+    with other columns beside it (they would be run together), nor text
     on a page that is scaled, flipped or shifted (every file Chrome prints):
     ``reflow_paragraph`` writes page coordinates, which mean another place
     there, so ``place_text`` carries words over on such pages. Text that is
@@ -1206,7 +1207,7 @@ def _needs_reflow(
     frame = text_frame(ops, min(match.operator_refs))
     if not frame.upright:
         return True
-    return frame.neutral and not line_has_room(
+    return frame.neutral and not stays_on_its_line(
         ops, page, match.characters, growth, resolver, width_cache, resolver_cache
     )
 
