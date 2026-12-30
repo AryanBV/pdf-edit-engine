@@ -354,7 +354,7 @@ class ContentStreamInterpreter:
                 cid_text = resolver.decode(cid_bytes)
             except KeyError:
                 # Advance position even for unmappable CIDs
-                self._tracker.advance_by_glyph(width_ts, char_code)
+                self._tracker.advance_by_glyph(width_ts, char_code, byte_width)
                 continue
 
             n_sub = len(cid_text) if cid_text else 1
@@ -383,7 +383,7 @@ class ContentStreamInterpreter:
                 )
                 # Advance only on the last sub-character of the ligature
                 if sub_ci == n_sub - 1:
-                    self._tracker.advance_by_glyph(width_ts, char_code)
+                    self._tracker.advance_by_glyph(width_ts, char_code, byte_width)
 
     @staticmethod
     def _char_code(raw: bytes, char_index: int, byte_width: int) -> int:

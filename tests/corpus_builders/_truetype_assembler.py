@@ -74,10 +74,10 @@ class _SubsetData:
     cap_height_1000: int
 
 
-def _subset_truetype(ttf_path: Path, corpus: str) -> _SubsetData:
+def _subset_truetype(ttf_path: Path, corpus: str, *, retain_gids: bool = False) -> _SubsetData:
     """Subset ``ttf_path`` to the glyphs needed for ``corpus``."""
     from fontTools import ttLib  # type: ignore[import-untyped]
-    from fontTools.subset import Subsetter  # type: ignore[import-untyped]
+    from fontTools.subset import Options, Subsetter  # type: ignore[import-untyped]
 
     full = ttLib.TTFont(str(ttf_path))
     try:
@@ -108,7 +108,7 @@ def _subset_truetype(ttf_path: Path, corpus: str) -> _SubsetData:
         # pin_font_timestamps() value survives the save.
         sub_font = ttLib.TTFont(str(ttf_path), recalcTimestamp=False)
         try:
-            subsetter = Subsetter()
+            subsetter = Subsetter(Options(retain_gids=retain_gids, notdef_outline=retain_gids))
             subsetter.populate(
                 glyphs=[glyph_order[g] for g in sorted(used_gids) if g < len(glyph_order)]
             )
@@ -162,6 +162,7 @@ def embed_identity_h_font(
     *,
     include_tounicode: bool = True,
     cid_to_gid_map: str = "/Identity",
+    retain_gids: bool = False,
 ) -> EmbeddedFont:
     """Subset ``ttf_path`` and add a Type0 / Identity-H font to ``pdf``.
 
@@ -178,11 +179,15 @@ def embed_identity_h_font(
             Defaults to ``"/Identity"``; pass any other name (e.g.
             ``"/Custom"``) to exercise the recovery gate that requires an
             Identity (or absent) ``/CIDToGIDMap``.
+        retain_gids: Keep each glyph at its number in the full font. The codes
+            on the page are those numbers, so only then does the page draw
+            the right outlines; without it only widths and text are right.
+            Glyph 0 keeps its box then, too.
 
     Returns:
         An :class:`EmbeddedFont` describing the embedded font.
     """
-    data = _subset_truetype(ttf_path, corpus)
+    data = _subset_truetype(ttf_path, corpus, retain_gids=retain_gids)
 
     font_stream = pikepdf.Stream(pdf, data.font_bytes)
     font_stream["/Length1"] = len(data.font_bytes)

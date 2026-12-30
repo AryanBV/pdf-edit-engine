@@ -10,6 +10,7 @@ set in Bitstream Vera, which may be embedded and redistributed.
 
 from __future__ import annotations
 
+import io
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import TYPE_CHECKING
 
 import pikepdf
 import pytest
+from fontTools.ttLib import TTFont  # type: ignore[import-untyped]
 from pdfminer.high_level import extract_pages
 from pdfminer.layout import LTChar
 
@@ -961,6 +963,134 @@ def test_a_lone_centred_line_grows_on_both_sides(tmp_path: Path, out: Path) -> N
     assert edit(source, out, "Anna Jacob", "Alexandra Jacob") == []
     left, right = span(line_of(out, "Alexandra"), "Alexandra Jacob")
     assert (left + right) / 2 == pytest.approx(200, abs=TOLERANCE)
+
+
+# ── Files from Word ───────────────────────────────────────────────────
+
+
+def _word_page(
+    path: Path, items: list[tuple[str, float, float, str]], used: str = "", tw: float = 0.0
+) -> None:
+    """The items as Word writes them: each line ends in a space shown by an operator of its own."""
+
+    def stream(font: EmbeddedFont) -> str:
+        ops = []
+        for words, x, y, align in items:
+            width = font.advance(words, 12)
+            left = x - {"left": 0.0, "right": width, "center": width / 2}[align]
+            ops.append(f"BT /F1 12 Tf {tw} Tw 1 0 0 1 {left:.4f} {y} Tm {show(font, words)} ET")
+            if ord(" ") in font.cp_to_gid:
+                ops.append(f"BT /F1 12 Tf 1 0 0 1 {left + width:.4f} {y} Tm {show(font, ' ')} ET")
+        return " ".join(ops)
+
+    codes = used + "".join(words for words, *_ in items)
+    build_placed_text_pdf(path, stream, word_codes=codes)
+
+
+def drawn(path: Path) -> str:
+    """The text by its outlines: code, glyph number, glyph name. ``/ToUnicode`` has no say.
+
+    A missing-glyph box reads as "\N{WHITE SQUARE}".
+    """
+    out = ""
+    with pikepdf.open(path) as pdf:
+        page = pdf.pages[0]
+        type0 = page["/Resources"]["/Font"]["/F1"]
+        cid_font = type0["/DescendantFonts"][0]
+        glyph_map = cid_font.get("/CIDToGIDMap")
+        numbers = glyph_map.read_bytes() if isinstance(glyph_map, pikepdf.Stream) else None
+        font = TTFont(io.BytesIO(cid_font["/FontDescriptor"]["/FontFile2"].read_bytes()))
+        order = font.getGlyphOrder()
+        letter = {
+            name.split(".")[0]: chr(cp) for cp, name in sorted(font.getBestCmap().items())[::-1]
+        }
+        letter[order[0].split(".")[0]] = "\N{WHITE SQUARE}"
+        for operands, op in pikepdf.parse_content_stream(page):
+            if str(op) not in ("Tj", "TJ"):
+                continue
+            for part in operands[0] if str(op) == "TJ" else operands:
+                raw = bytes(part) if isinstance(part, pikepdf.String) else b""
+                for at in range(0, len(raw), 2):
+                    code = raw[at : at + 2]
+                    if numbers is not None:
+                        cid = int.from_bytes(code, "big")
+                        code = numbers[2 * cid : 2 * cid + 2]
+                    out += letter[order[int.from_bytes(code, "big")].split(".")[0]]
+    return out
+
+
+LETTER = [
+    ("The parts from Acme arrive in May.", 40.0, 160.0, "left"),
+    ("The price does not change.", 40.0, 140.0, "left"),
+]
+
+
+def test_word_a_new_space_is_a_space_and_not_a_box(tmp_path: Path, out: Path) -> None:
+    source = tmp_path / "in.pdf"
+    _word_page(source, LETTER)
+    edit(source, out, "Acme", "Tim and Tom")
+    assert "\N{WHITE SQUARE}" not in drawn(out)
+    assert "The parts from Tim and Tom arrive in May." in drawn(out)
+    assert_flows(line_of(out, "arrive"))
+
+
+def test_word_a_font_without_a_space_of_its_own_gets_one(tmp_path: Path, out: Path) -> None:
+    """Word sets a bold name in a font that holds only its letters: code 0 is no space."""
+    source = tmp_path / "in.pdf"
+    _word_page(source, [("Acme", 40.0, 160.0, "left")])
+    edit(source, out, "Acme", "Acme Acme")
+    assert drawn(out) == "Acme Acme"
+
+
+def test_word_a_new_sign_does_not_take_the_code_of_another(tmp_path: Path, out: Path) -> None:
+    """Every space on the page turned into a quotation mark, and the result said success."""
+    source = tmp_path / "in.pdf"
+    _word_page(source, LETTER)
+    edit(source, out, "arrive", '"arrive!"')
+    expected = 'The parts from Acme "arrive!" in May.'
+    assert expected in drawn(out)
+    assert "The price does not change." in drawn(out)
+    assert text(line_of(out, "arrive")).strip() == expected
+    assert text(line_of(out, "price")).strip() == "The price does not change."
+
+
+def test_a_no_break_space_leaves_the_other_spaces_alone(tmp_path: Path, out: Path) -> None:
+    """Both share one glyph. Where the code is the glyph number, they shared the code too."""
+    plain, source = tmp_path / "plain.pdf", tmp_path / "in.pdf"
+    build_placed_text_pdf(plain, _placed(LETTER))  # type: ignore[arg-type]
+    with pikepdf.open(plain) as pdf:
+        cid_font = pdf.pages[0]["/Resources"]["/Font"]["/F1"]["/DescendantFonts"][0]
+        font = TTFont(io.BytesIO(cid_font["/FontDescriptor"]["/FontFile2"].read_bytes()))
+        for table in font["cmap"].tables:
+            table.cmap[0xA0] = "space"
+        font.save(changed := io.BytesIO())
+        cid_font["/FontDescriptor"]["/FontFile2"] = pdf.make_stream(changed.getvalue())
+        pdf.save(source)
+    edit(source, out, "Acme", "Acme\u00a0Sons")
+    assert text(line_of(out, "price")) == "The price does not change."
+    assert text(line_of(out, "arrive")) == "The parts from Acme\u00a0Sons arrive in May."
+    assert "The price does not change." in drawn(out)
+
+
+def test_word_a_centred_title_stays_centred(tmp_path: Path, out: Path) -> None:
+    """The space Word puts after every line is not part of what the eye sees centred."""
+    source = tmp_path / "in.pdf"
+    _word_page(source, [("Purchase Order", 200.0, 160.0, "center"), *LETTER[1:]], used="Final")
+    edit(source, out, "Purchase Order", "Final Purchase Order")
+    left, right = span(line_of(out, "Final"), "Final Purchase Order")
+    assert (left + right) / 2 == pytest.approx(200, abs=TOLERANCE)
+
+
+def test_word_spacing_is_not_for_fonts_with_two_byte_codes(tmp_path: Path, out: Path) -> None:
+    """ISO 32000-1, 9.3.3: only the single byte 32 is widened. Here code 32 is an "x"."""
+    source = tmp_path / "in.pdf"
+    used = "abcdefghijklmnopqrstuvw0123456 .x"
+    assert used.index("x") == 32
+    _word_page(source, [("a fox and an ox and x", 40.0, 160.0, "left")], used="." + used[:31], tw=9)
+    before = line_of(source, "fox")
+    assert_flows(before)
+    edit(source, out, "and an", "and one")
+    assert_flows(line_of(out, "fox"))
 
 
 # ── Blocks ────────────────────────────────────────────────────────────

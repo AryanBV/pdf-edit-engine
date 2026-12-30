@@ -225,7 +225,7 @@ class GraphicsStateTracker:
         a, b, c, d, e, f = self._text_matrix
         self._text_matrix = (a, b, c, d, tx * a + e, tx * b + f)
 
-    def advance_by_glyph(self, glyph_width: float, char_code: int) -> None:
+    def advance_by_glyph(self, glyph_width: float, char_code: int, byte_width: int = 1) -> None:
         """Advance the text position after rendering a glyph.
 
         Uses ISO 32000 section 9.4.4 displacement formula (without TJ component):
@@ -236,9 +236,11 @@ class GraphicsStateTracker:
 
         Args:
             glyph_width: Glyph width in text space (font units / 1000).
-            char_code: The character code (word spacing applied if 0x0020).
+            char_code: The character code (word spacing applied if 0x20).
+            byte_width: Bytes per code. Word spacing is for the single byte
+                0x20 only (ISO 32000-1, 9.3.3), never for a two-byte code.
         """
-        tw = self._word_spacing if char_code == 0x0020 else 0.0
+        tw = self._word_spacing if char_code == 0x20 and byte_width == 1 else 0.0
         tx = (glyph_width * self._font_size + self._char_spacing + tw) * self._horiz_scaling
 
         a, b, c, d, e, f = self._text_matrix

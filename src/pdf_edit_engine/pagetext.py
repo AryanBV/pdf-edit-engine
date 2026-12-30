@@ -26,7 +26,7 @@ from pdf_edit_engine.state import GraphicsStateTracker
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from pdf_edit_engine.encoding import FontResolverCache
+    from pdf_edit_engine.encoding import FontResolver, FontResolverCache
     from pdf_edit_engine.widths import GlyphWidthCache, GlyphWidths
 
 _Ops = list[Any]
@@ -170,6 +170,7 @@ class Token:
     y: float
     width: float  # visible width along the line
     advance: Vec  # how far the cursor moves
+    blank: bool = False  # a space: it takes room, but nobody sees where it ends
 
 
 @dataclass(slots=True)
@@ -378,7 +379,7 @@ def _read_show(
     font = fonts.get(tracker.font_name)
     if font is None or not operands or abs(a * d - b * c) < 1e-9:
         return None
-    byte_width, widths = font
+    byte_width, widths = font.byte_width, font.widths
 
     size, scaling = tracker.font_size, tracker.horizontal_scaling
     char_spacing, word_spacing = tracker.char_spacing, tracker.word_spacing
@@ -424,7 +425,7 @@ def _read_show(
             code = int.from_bytes(glyph, "big")
             width = widths.width_of(code)
             tx = width / 1000.0 * size + char_spacing
-            if code == 0x20:
+            if code == 0x20 and byte_width == 1:
                 tx += word_spacing
             tx *= scaling
             tokens.append(
@@ -436,6 +437,7 @@ def _read_show(
                     y + gone * b,
                     width * visible,
                     (tx * a, tx * b),
+                    font.is_blank(glyph),
                 )
             )
             gone += tx
@@ -444,8 +446,28 @@ def _read_show(
     return show
 
 
+class _Font:
+    """Code length and widths of a font, and which of its codes are spaces."""
+
+    def __init__(self, resolver: FontResolver, widths: GlyphWidths) -> None:
+        self.byte_width = resolver.byte_width
+        self.widths = widths
+        self._resolver = resolver
+        self._blank: dict[bytes, bool] = {}
+
+    def is_blank(self, code: bytes) -> bool:
+        known = self._blank.get(code)
+        if known is None:
+            try:
+                known = self._resolver.decode(code).isspace()
+            except KeyError:
+                known = False
+            self._blank[code] = known
+        return known
+
+
 class _Fonts:
-    """Code length and widths of the page's fonts, looked up once each."""
+    """The page's fonts, looked up once each."""
 
     def __init__(
         self, page: pikepdf.Page, resolver_cache: FontResolverCache, width_cache: GlyphWidthCache
@@ -453,15 +475,15 @@ class _Fonts:
         self._page = page
         self._resolver_cache = resolver_cache
         self._width_cache = width_cache
-        self._known: dict[str | None, tuple[int, GlyphWidths] | None] = {None: None}
+        self._known: dict[str | None, _Font | None] = {None: None}
 
-    def get(self, name: str | None) -> tuple[int, GlyphWidths] | None:
+    def get(self, name: str | None) -> _Font | None:
         """``None`` for a font that cannot be read."""
         if name is not None and name not in self._known:
             try:
                 resolver = self._resolver_cache.get_resolver(self._page, name)
                 table = self._width_cache.table(self._page, name)
-                self._known[name] = (resolver.byte_width, table)
+                self._known[name] = _Font(resolver, table)
             except (KeyError, TypeError, ValueError):
                 self._known[name] = None
         return self._known[name]
@@ -884,7 +906,13 @@ class Row:
 
     @property
     def right(self) -> float:
-        return max(t.x + t.width for t, _ in self.cells)
+        """Where the last letter ends. Word puts a space behind every line."""
+        return right_edge([t for t, _ in self.cells])
+
+
+def right_edge(tokens: list[Token]) -> float:
+    """Where the last visible glyph ends; the last of all when none is visible."""
+    return max(t.x + t.width for t in [t for t in tokens if not t.blank] or tokens)
 
 
 def _rows_of(text: PageText, em: float) -> list[Row]:
@@ -936,7 +964,8 @@ def glyph_length(
     for at in range(0, len(codes), show.byte_width):
         code = int.from_bytes(codes[at : at + show.byte_width], "big")
         width = width_cache.get_width(page, show.font, code) / 1000.0
-        spacing = show.char_spacing + (show.word_spacing if code == 0x0020 else 0.0)
+        widened = code == 0x20 and show.byte_width == 1
+        spacing = show.char_spacing + (show.word_spacing if widened else 0.0)
         total += width * show.size + spacing
     unit = show.scaling * math.hypot(show.linear[0], show.linear[1])
     return total * unit, (total - spacing) * unit
