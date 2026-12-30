@@ -1,0 +1,822 @@
+"""PageText module — a page as glyphs with their place on it, and back.
+
+PDF producers write one and the same line in very different ways: a single
+operator, an operator per glyph placed by ``Td`` on a page that is scaled and
+flipped (Chrome), a ``Tm`` per word, words that follow the cursor. This module
+hides that. :func:`read_page` walks the content stream once and records where
+every glyph lands, in page coordinates. :func:`write_change` takes a decision
+made on those glyphs (:class:`Change`: which go, what comes, which move) and
+writes it into whichever operators place them, leaving all others as they are.
+
+What to change is decided in ``placement`` and ``rewrap``.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any
+
+import pikepdf
+
+from pdf_edit_engine.state import GraphicsStateTracker
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from pdf_edit_engine.encoding import FontResolverCache
+    from pdf_edit_engine.widths import GlyphWidthCache
+
+_Ops = list[Any]
+Vec = tuple[float, float]
+Linear = tuple[float, float, float, float]
+# A glyph's address: instruction, string within its array (None for Tj), byte.
+Key = tuple[int, int | None, int]
+
+ZERO: Vec = (0.0, 0.0)
+
+_SHOW = frozenset({"Tj", "TJ", "'", '"'})
+_NEXT_LINE_SHOW = frozenset({"'", '"'})
+_MOVES = frozenset({"Tm", "Td", "TD", "T*"})
+_FRAME = _MOVES | {"BT", "cm", "q", "Q"}  # what a text frame depends on
+_PATH = frozenset({"m", "l", "c", "v", "y", "re", "h"})
+_PAINT = frozenset({"S", "s", "f", "F", "f*", "B", "b", "B*", "b*"})
+
+_IMAGE = frozenset({"Do", "INLINE IMAGE"})
+_NEUTRAL = (1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+# Distances in ems (heights of the edited text).
+SENTENCE_GAP = 0.8  # text closer than this continues the sentence; further is a column
+CLEARANCE = 0.25  # air kept in front of whatever does not move
+
+EPS = 0.005  # points; below this a correction is noise
+
+
+class Bundle(list[Any]):
+    """Several instructions that took the place of one.
+
+    Match objects address instructions by index, so an edit must not shift the
+    instructions of the edits still to come. An instruction that has to become
+    more than one therefore stays in its slot as a ``Bundle`` until the stream
+    is written out (:func:`expand`).
+    """
+
+
+def expand(ops: _Ops) -> _Ops:
+    """Return the instruction list with every :class:`Bundle` written out."""
+    flat: _Ops = []
+    for inst in ops:
+        if isinstance(inst, Bundle):
+            flat.extend(inst)
+        else:
+            flat.append(inst)
+    return flat
+
+
+@dataclass(frozen=True)
+class TextFrame:
+    """How a piece of text sits on the page.
+
+    Attributes:
+        linear: Linear part of the text matrix times the page matrix.
+        neutral: Neither matrix changes anything but the starting point of the
+            text, so page coordinates can be written into the stream as they are.
+    """
+
+    linear: Linear
+    neutral: bool
+
+    @property
+    def upright(self) -> bool:
+        """True when the text runs left to right on the page."""
+        return _is_upright(self.linear)
+
+
+def text_frame(ops: _Ops, index: int) -> TextFrame:
+    """Return the frame of the text shown by instruction ``index``."""
+    tracker = GraphicsStateTracker()
+    for inst in expand(ops[:index]):
+        op = _op(inst)
+        if op in _FRAME:
+            tracker.process_operator(op, _operands(inst))
+    linear = tracker.text_to_page()
+    neutral = all(
+        abs(have - want) < 1e-3
+        for have, want in zip((*linear, *tracker.ctm), _NEUTRAL, strict=True)
+    )
+    return TextFrame(linear, neutral)
+
+
+def _is_upright(linear: Linear) -> bool:
+    a, b, _, _ = linear
+    return a > 0 and abs(b) <= 1e-3 * a
+
+
+# ── Reading the page ──────────────────────────────────────────────────
+
+
+@dataclass(slots=True)
+class Token:
+    """One glyph or one spacing number of a show operator."""
+
+    key: Key
+    raw: bytes  # the glyph's code; empty for a number
+    number: float
+    x: float
+    y: float
+    width: float  # visible width along the line
+    advance: Vec  # how far the cursor moves
+
+
+@dataclass(slots=True)
+class Show:
+    """A show operator with the text state it runs under."""
+
+    index: int
+    linear: Linear  # text space to page
+    line: Vec  # start of the text line, which Td moves from
+    size: float
+    char_spacing: float
+    word_spacing: float
+    scaling: float
+    font: str
+    byte_width: int
+    clip_right: float
+    clip_bottom: float
+    tokens: list[Token] = field(default_factory=list)
+
+    @property
+    def upright(self) -> bool:
+        """True when the text runs left to right on the page."""
+        return _is_upright(self.linear)
+
+    @property
+    def height(self) -> float:
+        a, b, c, d = self.linear
+        return abs(self.size) * abs(a * d - b * c) / math.hypot(a, b)
+
+    def glyphs(self) -> Iterator[Token]:
+        return (t for t in self.tokens if t.raw)
+
+    def along(self, text_units: float) -> Vec:
+        """A distance along the line in text space, as a vector on the page."""
+        return (text_units * self.linear[0], text_units * self.linear[1])
+
+    def number_for(self, page_units: float, tighter: float) -> Decimal | int:
+        """The TJ number that moves the cursor right by ``page_units``.
+
+        ``tighter`` is the extra horizontal scale in force, as a factor.
+        """
+        per_unit = math.hypot(self.linear[0], self.linear[1]) * self.size * self.scaling
+        return _number(-page_units * 1000.0 / (per_unit * tighter))
+
+
+@dataclass(slots=True)
+class Drawn:
+    """A painted path (a rule, an underline, a border, a background) or a picture."""
+
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    first: int  # instructions that belong to this drawing alone
+    last: int
+
+
+@dataclass(slots=True)
+class PageText:
+    """The page as glyphs, positioning operators and drawings."""
+
+    ops: _Ops
+    shows: dict[int, Show]
+    moves: dict[int, tuple[Linear, Linear]]  # text to page, user space to page
+    paths: dict[int, tuple[float, ...]]  # matrix each path operator runs under
+    drawn: list[Drawn]
+
+
+def _op(inst: Any) -> str:
+    return str(inst.operator if hasattr(inst, "operator") else inst[1])
+
+
+def _operands(inst: Any) -> list[Any]:
+    return list(inst.operands if hasattr(inst, "operands") else inst[0])
+
+
+def _number(value: float) -> Decimal | int:
+    """A PDF number: four decimals, never an exponent."""
+    rounded = round(value, 4)
+    if rounded == int(rounded):
+        return int(rounded)
+    return Decimal(f"{rounded:.4f}")
+
+
+def _instruction(operator: str, *operands: object) -> tuple[list[object], pikepdf.Operator]:
+    return (list(operands), pikepdf.Operator(operator))
+
+
+def _solve(linear: Linear, vector: Vec) -> Vec:
+    """Coordinates, in the space ``linear`` maps from, of a vector on the page."""
+    a, b, c, d = linear
+    det = a * d - b * c
+    x, y = vector
+    return ((x * d - y * c) / det, (y * a - x * b) / det)
+
+
+def read_page(
+    ops: _Ops,
+    page: pikepdf.Page,
+    resolver_cache: FontResolverCache,
+    width_cache: GlyphWidthCache,
+) -> PageText:
+    """Walk the instructions once and record where everything lands."""
+    tracker = GraphicsStateTracker()
+    text = PageText(ops, {}, {}, {}, [])
+    clip = (math.inf, -math.inf)  # right and bottom edge
+    clips: list[tuple[float, float]] = []
+    path: list[tuple[float, float]] = []
+    path_start = 0
+    clipping = False
+
+    for i, inst in enumerate(ops):
+        op = _op(inst)
+        if op in _SHOW:
+            show = _read_show(i, inst, op, tracker, page, resolver_cache, width_cache, clip)
+            if show is not None:
+                text.shows[i] = show
+            if op in _NEXT_LINE_SHOW:
+                text.moves[i] = (tracker.text_to_page(), _linear(tracker.ctm))
+            continue
+        if op in _PATH:
+            if not path:
+                path_start = i
+            text.paths[i] = tracker.ctm
+            path.extend(_path_points(op, _operands(inst), tracker.ctm))
+            continue
+        if op in ("W", "W*"):
+            clipping = True
+            continue
+        if op in _PAINT or op == "n":
+            if path:
+                xs, ys = [p[0] for p in path], [p[1] for p in path]
+                if clipping:
+                    clip = (min(clip[0], max(xs)), max(clip[1], min(ys)))
+                if op != "n":
+                    box = Drawn(min(xs), min(ys), max(xs), max(ys), path_start, i)
+                    text.drawn.append(box)
+            path, clipping = [], False
+            continue
+        if op in _IMAGE:
+            if op != "Do" or _is_image(page, inst):
+                corners = _path_points("re", [0, 0, 1, 1], tracker.ctm)
+                xs, ys = [p[0] for p in corners], [p[1] for p in corners]
+                text.drawn.append(Drawn(min(xs), min(ys), max(xs), max(ys), i, i))
+            continue
+        if op == "q":
+            clips.append(clip)
+        elif op == "Q" and clips:
+            clip = clips.pop()
+        tracker.process_operator(op, _operands(inst))
+        if op in _MOVES:
+            text.moves[i] = (tracker.text_to_page(), _linear(tracker.ctm))
+    return text
+
+
+def _is_image(page: pikepdf.Page, inst: Any) -> bool:
+    try:
+        name = str(_operands(inst)[0])
+        return bool(page["/Resources"]["/XObject"][name].get("/Subtype") == "/Image")
+    except (KeyError, IndexError, TypeError):
+        return False
+
+
+def _linear(matrix: tuple[float, ...]) -> Linear:
+    return (matrix[0], matrix[1], matrix[2], matrix[3])
+
+
+def _path_points(op: str, operands: list[Any], ctm: tuple[float, ...]) -> list[tuple[float, float]]:
+    v = [float(o) for o in operands]
+    if op == "re" and len(v) == 4:
+        v = [v[0], v[1], v[0] + v[2], v[1] + v[3], v[0], v[1] + v[3], v[0] + v[2], v[1]]
+    a, b, c, d, e, f = ctm
+    return [(x * a + y * c + e, x * b + y * d + f) for x, y in zip(v[0::2], v[1::2], strict=False)]
+
+
+def _read_show(
+    index: int,
+    inst: Any,
+    op: str,
+    tracker: GraphicsStateTracker,
+    page: pikepdf.Page,
+    resolver_cache: FontResolverCache,
+    width_cache: GlyphWidthCache,
+    clip: tuple[float, float],
+) -> Show | None:
+    """Read one show operator; ``None`` when its font cannot be read."""
+    operands = _operands(inst)
+    if op == '"':
+        tracker.process_operator("Tw", operands[0:1])
+        tracker.process_operator("Tc", operands[1:2])
+    if op in _NEXT_LINE_SHOW:
+        tracker.process_operator("T*", [])
+    font = tracker.font_name
+    linear = tracker.text_to_page()
+    if font is None or not operands or abs(linear[0] * linear[3] - linear[1] * linear[2]) < 1e-9:
+        return None
+    try:
+        byte_width = resolver_cache.get_resolver(page, font).byte_width
+    except (KeyError, TypeError, ValueError):
+        return None
+
+    show = Show(
+        index=index,
+        linear=linear,
+        line=tracker.line_origin(),
+        size=tracker.font_size,
+        char_spacing=tracker.char_spacing,
+        word_spacing=tracker.word_spacing,
+        scaling=tracker.horizontal_scaling,
+        font=font,
+        byte_width=byte_width,
+        clip_right=clip[0],
+        clip_bottom=clip[1],
+    )
+    along = math.hypot(linear[0], linear[1])
+    items = list(operands[0]) if op == "TJ" else [operands[-1]]
+    fragment = -1
+    for item in items:
+        if not isinstance(item, pikepdf.String):
+            x, y = tracker.get_text_position()
+            tracker.apply_tj_displacement(float(item))
+            x1, y1 = tracker.get_text_position()
+            key = (index, fragment, -1)
+            show.tokens.append(Token(key, b"", float(item), x, y, 0.0, (x1 - x, y1 - y)))
+            continue
+        fragment += 1
+        raw = bytes(item)
+        for at in range(0, len(raw) - byte_width + 1, byte_width):
+            code = int.from_bytes(raw[at : at + byte_width], "big")
+            width = width_cache.get_width(page, font, code) / 1000.0
+            x, y = tracker.get_text_position()
+            tracker.advance_by_glyph(width, code)
+            x1, y1 = tracker.get_text_position()
+            show.tokens.append(
+                Token(
+                    key=(index, fragment if op == "TJ" else None, at),
+                    raw=raw[at : at + byte_width],
+                    number=0.0,
+                    x=x,
+                    y=y,
+                    width=width * show.size * show.scaling * along,
+                    advance=(x1 - x, y1 - y),
+                )
+            )
+    return show
+
+
+# ── Writing the page back ─────────────────────────────────────────────
+
+
+@dataclass(slots=True)
+class Run:
+    """New text that stands on one line."""
+
+    raw: bytes
+    x: float
+    y: float
+    length: float  # on the page, spacing included, after the squeeze
+
+
+@dataclass(slots=True)
+class NewText:
+    """The text that replaces the dropped glyphs."""
+
+    at: Key  # the first dropped glyph, whose place in the stream it takes
+    runs: list[Run]
+
+
+@dataclass
+class Change:
+    """An edit, decided: what goes, what comes, and what moves where."""
+
+    move: dict[Key, Vec] = field(default_factory=dict)
+    swap: dict[Key, tuple[bytes, Vec]] = field(default_factory=dict)  # new code, new advance
+    drop: set[Key] = field(default_factory=set)
+    new: NewText | None = None
+    tight: set[Key] = field(default_factory=set)  # glyphs set tighter, with the new text
+    tighter: float = 1.0  # by this factor
+
+    def span(self) -> tuple[int, int]:
+        """First and last instruction that shows something of the edit."""
+        touched = [key[0] for keys in (self.move, self.swap, self.drop) for key in keys]
+        return min(touched), max(touched)
+
+
+def write_change(text: PageText, change: Change) -> dict[int, list[Any]]:
+    """Write ``change`` into the operators that place its glyphs.
+
+    Returns:
+        The instructions that replace each changed instruction.
+    """
+    patch: dict[int, list[Any]] = {}
+    first, last = change.span()
+    line = ZERO  # how far the start of the text line is from where it was
+    cursor = ZERO  # the same for the cursor
+
+    for i in range(first, len(text.ops)):
+        op = _op(text.ops[i])
+        if op == "BT":
+            line = cursor = ZERO
+        elif op == "ET":
+            if i > last:
+                break
+        elif op in _MOVES or op in _NEXT_LINE_SHOW:
+            wanted = _displacement_after(text, i, change)
+            linear, user = text.moves[i]
+            by = wanted if op == "Tm" else (wanted[0] - line[0], wanted[1] - line[1])
+            if math.hypot(*by) > EPS:
+                patch[i] = _shift_move(text.ops[i], op, by, linear, user)
+            line = cursor = wanted
+        if op in _SHOW and i in text.shows:
+            written, cursor, line = _write_show(text, text.shows[i], op, cursor, line, change)
+            if written is not None:
+                before = patch.pop(i, None)
+                patch[i] = [*(before[:-1] if before else []), *written]
+    return patch
+
+
+def _displacement_after(text: PageText, i: int, change: Change) -> Vec:
+    """How far the text that instruction ``i`` positions has to move.
+
+    That is the move of the first glyph still shown there, plus the room of the
+    glyphs in front of it that are gone.
+    """
+    gone_x = gone_y = 0.0
+    start = i if _op(text.ops[i]) in _NEXT_LINE_SHOW else i + 1
+    for j in range(start, len(text.ops)):
+        op = _op(text.ops[j])
+        if j != i and (op in _MOVES or op in _NEXT_LINE_SHOW or op == "ET"):
+            break
+        show = text.shows.get(j)
+        if show is None:
+            continue
+        for token, dropped in _with_drops(show, change):
+            if dropped:
+                if change.new is not None and token.key == change.new.at:
+                    run = change.new.runs[0]
+                    return (run.x - token.x, run.y - token.y)
+                gone_x, gone_y = gone_x + token.advance[0], gone_y + token.advance[1]
+            elif token.raw:
+                dx, dy = change.move.get(token.key, ZERO)
+                return (dx + gone_x, dy + gone_y)
+    return ZERO
+
+
+def _with_drops(show: Show, change: Change) -> Iterator[tuple[Token, bool]]:
+    """Tokens with whether they go. A number goes when both its neighbours do."""
+    glyphs = [t for t in show.tokens if t.raw]
+    if not any(t.key in change.drop for t in glyphs):
+        yield from ((t, False) for t in show.tokens)
+        return
+    going = [bool(t.raw) and t.key in change.drop for t in show.tokens]
+    first = going.index(True)
+    last = len(going) - 1 - going[::-1].index(True)
+    for n, token in enumerate(show.tokens):
+        yield token, going[n] or (not token.raw and first < n < last)
+
+
+def _shift_move(inst: Any, op: str, by: Vec, linear: Linear, user: Linear) -> list[Any]:
+    """The positioning instruction ``inst``, moved by ``by`` on the page."""
+    operands = _operands(inst)
+    if op == "Tm":
+        x, y = _solve(user, by)
+        operands[4] = _number(float(operands[4]) + x)
+        operands[5] = _number(float(operands[5]) + y)
+        return [_instruction("Tm", *operands)]
+    x, y = _solve(linear, by)
+    if op in ("Td", "TD"):
+        moved = [_number(float(operands[0]) + x), _number(float(operands[1]) + y)]
+        if op == "TD" and moved[1] != _number(float(operands[1])):
+            # TD also sets the leading, which has to stay what it was.
+            leading = _instruction("TL", _number(-float(operands[1])))
+            return [leading, _instruction("Td", *moved)]
+        return [_instruction(op, *moved)]
+    # T*, ' and " carry no x of their own: move the line first.
+    return [_instruction("Td", _number(x), _number(y)), inst]
+
+
+class _Array:
+    """A TJ array being written, one glyph at a time."""
+
+    def __init__(self) -> None:
+        self.items: list[object] = []
+        self._string = bytearray()
+
+    def glyph(self, raw: bytes) -> None:
+        self._string += raw
+
+    def number(self, value: Decimal | int | float) -> None:
+        if value:
+            self._close()
+            self.items.append(value)
+
+    def _close(self) -> None:
+        if self._string:
+            self.items.append(pikepdf.String(bytes(self._string)))
+            self._string = bytearray()
+
+    def take(self) -> list[Any]:
+        """The instruction for what was written so far, and an empty array again."""
+        self._close()
+        items, self.items = self.items, []
+        if not items:
+            return []
+        if len(items) == 1 and isinstance(items[0], pikepdf.String):
+            return [_instruction("Tj", items[0])]
+        return [_instruction("TJ", pikepdf.Array(items))]
+
+
+def _write_show(
+    text: PageText, show: Show, op: str, cursor: Vec, line: Vec, change: Change
+) -> tuple[list[Any] | None, Vec, Vec]:
+    """Rewrite a show operator so that each glyph lands where it should.
+
+    Args:
+        text: The page.
+        show: The operator, as read.
+        op: Its name.
+        cursor: How far the cursor is from where it was when this operator ran.
+        line: The same for the start of the text line.
+        change: The edit.
+
+    Returns:
+        The instructions, or ``None`` when the operator can stay as it is, then
+        ``cursor`` and ``line`` once it has run.
+    """
+    along = math.hypot(show.linear[0], show.linear[1])
+    ux, uy = show.linear[0] / along, show.linear[1] / along
+    array = _Array()
+    out: list[Any] = []
+    changed = False
+    tighter = 1.0  # the extra scale in force
+
+    def tighten(factor: float) -> None:
+        nonlocal tighter
+        if factor != tighter:
+            out.extend(array.take())
+            out.append(_instruction("Tz", _number(100.0 * factor * show.scaling)))
+            tighter = factor
+
+    def go(at: Vec, to: Vec) -> bool:
+        """Bring the cursor from ``at`` to ``to`` on the page, if it is not there."""
+        nonlocal line
+        dx, dy = to[0] - at[0], to[1] - at[1]
+        if abs(dy * ux - dx * uy) <= EPS:
+            off = dx * ux + dy * uy
+            if abs(off) <= EPS:
+                return False
+            array.number(show.number_for(off, tighter))
+            return True
+        out.extend(array.take())
+        start = (show.line[0] + line[0], show.line[1] + line[1])
+        x, y = _solve(show.linear, (to[0] - start[0], to[1] - start[1]))
+        out.append(_instruction("Td", _number(x), _number(y)))
+        line = (to[0] - show.line[0], to[1] - show.line[1])
+        return True
+
+    for token, dropped in _with_drops(show, change):
+        at = (token.x + cursor[0], token.y + cursor[1])
+        if dropped:
+            changed = True
+            new = change.new
+            if new is not None and token.key == new.at:
+                tighten(change.tighter)
+                for run in new.runs:
+                    go(at, (run.x, run.y))
+                    array.glyph(run.raw)
+                    at = (run.x + run.length * ux, run.y + run.length * uy)
+                cursor = (at[0] - token.x, at[1] - token.y)
+            cursor = (cursor[0] - token.advance[0], cursor[1] - token.advance[1])
+            continue
+        if not token.raw:
+            array.number(token.number)
+            cursor = _less(cursor, token.advance, 1.0 - tighter)
+            continue
+        tighten(change.tighter if token.key in change.tight else 1.0)
+        wanted = change.move.get(token.key, ZERO)
+        if go(at, (token.x + wanted[0], token.y + wanted[1])):
+            changed = True
+            cursor = wanted
+        raw, advance = change.swap.get(token.key, (token.raw, token.advance))
+        if token.key in change.swap:
+            changed = True
+            cursor = (
+                cursor[0] + advance[0] - token.advance[0],
+                cursor[1] + advance[1] - token.advance[1],
+            )
+        array.glyph(raw)
+        if tighter != 1.0:
+            changed = True
+            cursor = _less(cursor, advance, 1.0 - tighter)
+
+    if not changed:
+        return None, cursor, line
+    tighten(1.0)
+    out += array.take()
+    if op in _NEXT_LINE_SHOW:
+        out = [_instruction("T*"), *out]
+        if op == '"':
+            word, char, _ = _operands(text.ops[show.index])
+            out = [_instruction("Tw", word), _instruction("Tc", char), *out]
+    return out, cursor, line
+
+
+def _less(cursor: Vec, advance: Vec, part: float) -> Vec:
+    return (cursor[0] - part * advance[0], cursor[1] - part * advance[1])
+
+
+# ── Drawings and links that belong to text ────────────────────────────
+
+_Shift = Callable[[float], float]
+
+
+def can_move(text: PageText, box: Drawn) -> bool:
+    """True for a path whose own coordinates run along the page's; never for a picture."""
+    frames = [text.paths[i] for i in range(box.first, box.last) if i in text.paths]
+    return bool(frames) and all(abs(m[1]) < 1e-6 and abs(m[2]) < 1e-6 and m[0] > 0 for m in frames)
+
+
+def _own_paths(text: PageText, box: Drawn) -> Iterator[int]:
+    """Path instructions of ``box``, with the clip drawn for it alone.
+
+    Chrome interrupts an underline where a letter crosses it, by clipping:
+    ``q (page minus the letters) W* n q (underline) f Q Q``. The clip has to
+    move with the line it cuts.
+    """
+    first = box.first
+    depth = 0
+    for i in range(box.first - 1, -1, -1):
+        op = _op(text.ops[i])
+        if op in ("Q", "ET") or op in _PAINT:
+            break
+        if op == "q":
+            depth += 1
+            first = i
+            if depth == 2:
+                break
+    return (i for i in range(first, box.last) if i in text.paths)
+
+
+def shift_drawing(
+    text: PageText, box: Drawn, fx: _Shift, fy: _Shift, *, close: tuple[float, float] | None = None
+) -> dict[int, list[Any]]:
+    """Move a drawing: ``fx`` and ``fy`` give the new page coordinates of its points.
+
+    ``close`` is a stretch of the line whose letters are replaced: gaps cut into
+    an underline there, where the old letters crossed it, are closed.
+    """
+    patch: dict[int, list[Any]] = {}
+    around: set[int] = set()  # the sheet the clip is cut from stays as it is
+    for shape in _gaps(text, box):
+        points = _points(text, shape)
+        xs, ys = [x for x, _ in points], [y for _, y in points]
+        gap = min(xs) >= box.x0 - EPS and max(xs) <= box.x1 + EPS
+        if min(xs) <= box.x0 and max(xs) >= box.x1 and min(ys) <= box.y0 and max(ys) >= box.y1:
+            around.update(shape)
+        elif gap and close and min(xs) >= close[0] - EPS and max(xs) <= close[1] + EPS:
+            patch.update(dict.fromkeys(shape, []))
+    for i in _own_paths(text, box):
+        if i in around or i in patch:
+            continue
+        a, _, _, d, e, f = text.paths[i]
+        op = _op(text.ops[i])
+        v = [float(o) for o in _operands(text.ops[i])]
+        if op == "re":
+            x0, x1 = fx(v[0] * a + e), fx((v[0] + v[2]) * a + e)
+            y0, y1 = fy(v[1] * d + f), fy((v[1] + v[3]) * d + f)
+            v = [(x0 - e) / a, (y0 - f) / d, (x1 - x0) / a, (y1 - y0) / d]
+        else:
+            v[0::2] = [(fx(x * a + e) - e) / a for x in v[0::2]]
+            v[1::2] = [(fy(y * d + f) - f) / d for y in v[1::2]]
+        patch[i] = [_instruction(op, *(_number(n) for n in v))]
+    return patch
+
+
+def _points(text: PageText, shape: list[int]) -> list[Vec]:
+    return [
+        point
+        for i in shape
+        for point in _path_points(_op(text.ops[i]), _operands(text.ops[i]), text.paths[i])
+    ]
+
+
+def _gaps(text: PageText, box: Drawn) -> list[list[int]]:
+    """The separate shapes of the clip drawn for ``box``, as instruction indices."""
+    shapes: list[list[int]] = []
+    for i in _own_paths(text, box):
+        if i >= box.first:
+            break
+        if _op(text.ops[i]) in ("m", "re"):
+            shapes.append([])
+        if shapes:
+            shapes[-1].append(i)
+    return shapes
+
+
+def shift_link(link: Any, fx: _Shift, fy: _Shift) -> None:
+    """Move the clickable area of a link."""
+    x0, y0, x1, y1 = (float(v) for v in link["/Rect"])
+    link["/Rect"] = pikepdf.Array([fx(x0), fy(y0), fx(x1), fy(y1)])
+    quads = link.get("/QuadPoints")
+    if quads is not None:
+        points = [float(v) for v in quads]
+        points[0::2] = [fx(x) for x in points[0::2]]
+        points[1::2] = [fy(y) for y in points[1::2]]
+        link["/QuadPoints"] = pikepdf.Array(points)
+
+
+def link_box(link: Any) -> Drawn:
+    x0, y0, x1, y1 = (float(v) for v in link["/Rect"])
+    return Drawn(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1), 0, 0)
+
+
+def links(page: pikepdf.Page) -> list[Any]:
+    annots = page.get("/Annots")
+    if annots is None:
+        return []
+    return [a for a in annots if a.get("/Subtype") == "/Link" and "/Rect" in a]
+
+
+# ── Lines and columns ─────────────────────────────────────────────────
+
+
+@dataclass(slots=True)
+class Row:
+    """Glyphs that stand on one line, left to right, with the operator of each."""
+
+    y: float
+    cells: list[tuple[Token, Show]]
+
+    @property
+    def left(self) -> float:
+        return self.cells[0][0].x
+
+    @property
+    def right(self) -> float:
+        return max(t.x + t.width for t, _ in self.cells)
+
+
+def rows_of(text: PageText, em: float) -> list[Row]:
+    """All upright text of the page as lines, top to bottom.
+
+    Raised and lowered letters belong to the fuller line they stand next to.
+    """
+    cells = [(t, s) for s in text.shows.values() if s.upright for t in s.glyphs()]
+    cells.sort(key=lambda c: -c[0].y)
+    exact: list[Row] = []
+    for cell in cells:
+        if exact and exact[-1].y - cell[0].y <= 0.1 * em:
+            exact[-1].cells.append(cell)
+        else:
+            exact.append(Row(cell[0].y, [cell]))
+    rows: list[Row] = []
+    for row in exact:
+        if rows and rows[-1].y - row.y <= 0.5 * em:
+            above = rows[-1]
+            fuller = above.y if len(above.cells) >= len(row.cells) else row.y
+            rows[-1] = Row(fuller, [*above.cells, *row.cells])
+        else:
+            rows.append(row)
+    for row in rows:
+        row.cells.sort(key=lambda c: c[0].x)
+    return rows
+
+
+def columns_of(row: Row, em: float) -> list[Row]:
+    """The line cut where the gap is too wide for a sentence."""
+    columns = [Row(row.y, [row.cells[0]])]
+    end = row.cells[0][0].x + row.cells[0][0].width
+    for cell in row.cells[1:]:
+        if cell[0].x - end > SENTENCE_GAP * em:
+            columns.append(Row(row.y, []))
+        columns[-1].cells.append(cell)
+        end = max(end, cell[0].x + cell[0].width)
+    return columns
+
+
+# ── Lengths ───────────────────────────────────────────────────────────
+
+
+def glyph_length(
+    codes: bytes, show: Show, page: pikepdf.Page, width_cache: GlyphWidthCache
+) -> tuple[float, float]:
+    """Length of ``codes`` on the page: with and without the spacing after the last."""
+    total = spacing = 0.0
+    for at in range(0, len(codes), show.byte_width):
+        code = int.from_bytes(codes[at : at + show.byte_width], "big")
+        width = width_cache.get_width(page, show.font, code) / 1000.0
+        spacing = show.char_spacing + (show.word_spacing if code == 0x0020 else 0.0)
+        total += width * show.size + spacing
+    unit = show.scaling * math.hypot(show.linear[0], show.linear[1])
+    return total * unit, (total - spacing) * unit

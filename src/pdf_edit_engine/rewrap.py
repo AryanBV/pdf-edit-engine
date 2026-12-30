@@ -1,0 +1,583 @@
+"""Rewrap module — carry words over to the next line when an edit needs the room.
+
+``placement`` keeps an edit on its line. When the line is full, the words at its
+end belong on the next one, and so on to the end of the paragraph. This module
+decides which words go where. It moves the glyphs that are on the page, each
+with its own font, size and colour, instead of setting the paragraph anew, so
+bold words, links and underlines come along.
+
+It would rather do nothing than guess: whenever something in the paragraph
+cannot be placed with certainty (a formula, a picture, a link that would break
+in two, no free line below) it returns ``None`` and the edit stays on its line.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from pdf_edit_engine.pagetext import (
+    CLEARANCE,
+    EPS,
+    ZERO,
+    Change,
+    Drawn,
+    Key,
+    NewText,
+    PageText,
+    Row,
+    Run,
+    Show,
+    Token,
+    Vec,
+    can_move,
+    columns_of,
+    glyph_length,
+    link_box,
+    links,
+    rows_of,
+    shift_drawing,
+    shift_link,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    import pikepdf
+
+    from pdf_edit_engine.encoding import FontResolver, FontResolverCache
+    from pdf_edit_engine.widths import GlyphWidthCache
+
+# Distances in ems.
+_MIN_LEADING, _MAX_LEADING = 0.9, 2.6
+_SAME_LEFT = 0.3
+_MAX_INDENT = 4.0
+_WORD_GAP = 0.15  # letters further apart than this are two words
+_MIN_COLUMN = 15.0  # narrower blocks are lists and addresses, not wrapped text
+_DEFAULT_LEADING = 1.4
+_AIR_BELOW = 0.55  # under the baseline of a new line, before whatever comes next
+_SHORT = 0.6  # of the column: a line that is not full
+
+_SENTENCE_END = frozenset(".!?:")
+
+_NO_KEY: Key = (0, None, 0)
+
+_Cell = tuple[Token, Show]
+
+
+@dataclass(slots=True)
+class _Atom:
+    """One glyph to place: kept (``token``) or new."""
+
+    raw: bytes
+    width: float
+    advance: float
+    blank: bool
+    token: Token | None = None
+    row: int = 0
+
+
+@dataclass(slots=True)
+class _Word:
+    """Letters that stay together, and the blanks behind them."""
+
+    letters: list[_Atom] = field(default_factory=list)
+    blanks: list[_Atom] = field(default_factory=list)
+    offsets: list[float] = field(default_factory=list)  # of letters, then blanks
+    width: float = 0.0
+    space: float = 0.0  # to the next word on the same line
+    starts_row: int | None = None  # the row it was the first word of
+
+
+def rewrap(
+    text: PageText,
+    page: pikepdf.Page,
+    matched: list[Token],
+    codes: bytes,
+    show: Show,
+    limit: float,
+    resolver: FontResolver,
+    resolver_cache: FontResolverCache,
+    width_cache: GlyphWidthCache,
+) -> tuple[Change, dict[int, list[Any]]] | None:
+    """Fit new text into its paragraph by moving words from line to line.
+
+    Args:
+        text: The page as read by ``placement``.
+        page: The page object.
+        matched: Glyphs the new text replaces, in reading order.
+        codes: The new text, encoded.
+        show: Show operator of the first matched glyph.
+        limit: Right edge the line must not pass.
+        resolver: Resolver of the new text's font.
+        resolver_cache: Font resolver cache.
+        width_cache: Glyph width cache.
+
+    Returns:
+        The change to write and the instructions of moved drawings; ``None``
+        when nothing has to change lines, or when it cannot be done safely.
+    """
+    job = _Rewrap(text, page, show, limit, resolver, resolver_cache, width_cache)
+    return job.run(matched, codes)
+
+
+def column_edge(
+    text: PageText,
+    page: pikepdf.Page,
+    matched: list[Token],
+    show: Show,
+    limit: float,
+    resolver: FontResolver,
+    resolver_cache: FontResolverCache,
+    width_cache: GlyphWidthCache,
+) -> float:
+    """Right edge of the column the matched glyphs stand in: ``limit`` or less."""
+    job = _Rewrap(text, page, show, limit, resolver, resolver_cache, width_cache)
+    return job.edge(matched)
+
+
+class _Rewrap:
+    def __init__(
+        self,
+        text: PageText,
+        page: pikepdf.Page,
+        show: Show,
+        limit: float,
+        resolver: FontResolver,
+        resolver_cache: FontResolverCache,
+        width_cache: GlyphWidthCache,
+    ) -> None:
+        self._text = text
+        self._page = page
+        self._show = show
+        self._em = show.height
+        self._limit = limit
+        self._resolver = resolver
+        self._resolver_cache = resolver_cache
+        self._width_cache = width_cache
+        self._decoded: dict[tuple[str, bytes], str] = {}
+        self._space = self._space_width()
+        self._justified = False
+
+    def run(self, matched: list[Token], codes: bytes) -> tuple[Change, dict[int, list[Any]]] | None:
+        rows, leading = self._paragraph(matched)
+        if not rows:
+            return None
+        mine = {t.key for row in rows for t, _ in row.cells}
+        if any(t.key not in mine for t in matched):
+            return None  # the match runs over the end of the paragraph
+        words = self._words(rows, matched, codes)
+        placed = self._lay_out(rows, words)
+        if placed is None:
+            return None
+        crossed = any(atom.token is None or atom.row != row for atom, _, row in placed if row)
+        if not crossed and self._on_one_row(matched, rows):
+            return None  # it all fits where it is
+        used = max(row for _, _, row in placed) + 1
+        lines = [row.y for row in rows[:used]]
+        while len(lines) < used:
+            lines.append(lines[-1] - leading)
+        change = self._change(placed, rows, lines, matched)
+        if change is None or not self._free(rows, lines, mine):
+            return None
+        patch = self._carry_drawings(rows, change)
+        return None if patch is None else (change, patch)
+
+    def edge(self, matched: list[Token]) -> float:
+        self._paragraph(matched)
+        return self._limit
+
+    # Finding the paragraph ───────────────────────────────────────────
+
+    def _decode(self, token: Token, show: Show) -> str:
+        key = (show.font, token.raw)
+        if key not in self._decoded:
+            try:
+                resolver = self._resolver_cache.get_resolver(self._page, show.font)
+                self._decoded[key] = resolver.decode(token.raw)
+            except (KeyError, TypeError, ValueError):
+                self._decoded[key] = ""
+        return self._decoded[key]
+
+    def _is_blank(self, token: Token, show: Show) -> bool:
+        """True for a space a line may break at."""
+        letter = self._decode(token, show)
+        return letter.isspace() and letter != "\u00a0"
+
+    def _last_letter(self, cells: list[_Cell]) -> str:
+        letters = [self._decode(t, s) for t, s in cells if not self._is_blank(t, s)]
+        return letters[-1][-1:] if letters else ""
+
+    def _space_width(self) -> float:
+        try:
+            full, _ = glyph_length(
+                self._resolver.encode(" "), self._show, self._page, self._width_cache
+            )
+        except KeyError:
+            return 0.28 * self._em
+        return full
+
+    def _right(self, cells: list[_Cell]) -> float:
+        """Where the last visible letter ends."""
+        visible = [t for t, s in cells if not self._is_blank(t, s)] or [t for t, _ in cells]
+        return max(t.x + t.width for t in visible)
+
+    def _first_word(self, cells: list[_Cell]) -> float:
+        """Width of the first word."""
+        start = end = cells[0][0].x
+        for token, show in cells:
+            if self._is_blank(token, show) or token.x - end > _WORD_GAP * self._em:
+                break
+            end = token.x + token.width
+        return end - start
+
+    def _columns(self, row: Row) -> list[Row]:
+        return columns_of(row, self._em)
+
+    def _paragraph(self, matched: list[Token]) -> tuple[list[Row], float]:
+        """The lines from the edited one down that its words may flow into, and the leading."""
+        rows = rows_of(self._text, self._em)
+        at = next(
+            n for n, row in enumerate(rows) if any(t.key == matched[0].key for t, _ in row.cells)
+        )
+        mine = next(
+            chain
+            for chain in self._columns(rows[at])
+            if any(t.key == matched[0].key for t, _ in chain.cells)
+        )
+        above = self._neighbours(mine, rows[:at][::-1], up=True)
+        below = self._neighbours(mine, rows[at + 1 :], up=False)
+        if above and below:
+            # One leading per paragraph: a wider step is where it ends.
+            step = above[0].y - mine.y
+            if abs((mine.y - below[0].y) - step) > 0.15 * self._em:
+                below = []
+        block = [*above[::-1], mine, *below]
+        self._limit = min(self._limit, self._column(block))
+
+        flowing = [mine]
+        for row in below:
+            before = flowing[-1]
+            needs = self._right(before.cells) + self._space + self._first_word(row.cells)
+            if needs <= self._limit:
+                break  # it would have fitted: the line was ended on purpose
+            short = self._right(row.cells) - row.left < _SHORT * (self._limit - row.left)
+            if short and self._last_letter(before.cells) in _SENTENCE_END:
+                break  # as likely a line of its own ("Total"): never join two paragraphs
+            flowing.append(row)
+        if len(block) > 1:
+            n = next(i for i, row in enumerate(block) if row is flowing[-1])
+            leading = block[n - 1].y - block[n].y if n else block[0].y - block[1].y
+        else:
+            leading = self._usual_leading(rows)
+        self._justified = self._is_justified(block)
+        return flowing, leading
+
+    def _usual_leading(self, rows: list[Row]) -> float:
+        """The most common distance between two lines of this size on the page."""
+        steps: dict[float, int] = {}
+        for upper, lower in zip(rows, rows[1:], strict=False):
+            if abs(upper.cells[0][1].height - self._em) > 0.1 * self._em:
+                continue
+            step = round(upper.y - lower.y, 1)
+            if _MIN_LEADING * self._em <= step <= 2.0 * self._em:
+                steps[step] = steps.get(step, 0) + 1
+        if not steps:
+            return _DEFAULT_LEADING * self._em
+        return max(steps, key=lambda step: (steps[step], -step))
+
+    def _is_justified(self, block: list[Row]) -> bool:
+        """True when all lines but the last end at the very same place."""
+        ends = [self._right(row.cells) for row in block[:-1]]
+        if len(ends) < 2 or max(ends) - min(ends) > 0.05 * self._em:
+            return False
+        self._limit = min(self._limit, max(ends) + EPS)
+        return True
+
+    def _neighbours(self, start: Row, rows: list[Row], *, up: bool) -> list[Row]:
+        """Lines next to ``start`` that are set like it: same size, left edge and leading."""
+        found: list[Row] = []
+        last, step = start, 0.0
+        right = self._right(start.cells)
+        for row in rows:
+            beside = [c for c in self._columns(row) if c.left < right]
+            chain = next((c for c in beside if self._right(c.cells) > last.left), None)
+            if chain is None:
+                continue
+            distance = abs(last.y - row.y)
+            if not _MIN_LEADING * self._em <= distance <= _MAX_LEADING * self._em:
+                break
+            if step and abs(distance - step) > 0.15 * self._em:
+                break
+            if abs(chain.cells[0][1].height - self._em) > 0.1 * self._em:
+                break
+            indent = (chain.left - last.left if up else last.left - chain.left) / self._em
+            # Only a first line stands further in than the lines below it.
+            first_line = up or last is start
+            if abs(indent) > _SAME_LEFT and not (first_line and 0 < indent <= _MAX_INDENT):
+                break
+            found.append(chain)
+            step = distance
+            if up and abs(indent) > _SAME_LEFT:
+                break
+            last = chain
+        return found
+
+    def _column(self, block: list[Row]) -> float:
+        """Right edge of the column, read off the lines that were wrapped in it.
+
+        Each line but the last ends because the next word did not fit, so the
+        edge lies between the longest line and the shortest "line plus next
+        word". Infinite when the lines do not say.
+        """
+        if len(block) < 3:
+            return math.inf
+        ends = [self._right(row.cells) for row in block]
+        longest = max(ends)
+        shortest = min(
+            end + self._space + self._first_word(row.cells)
+            for end, row in zip(ends, block[1:], strict=False)
+        )
+        wide = longest - min(row.left for row in block) >= _MIN_COLUMN * self._em
+        if not wide or shortest <= longest:
+            return math.inf
+        return min(longest + 0.5 * self._em, shortest - 0.01)
+
+    # Words ───────────────────────────────────────────────────────────
+
+    def _words(self, rows: list[Row], matched: list[Token], codes: bytes) -> list[_Word]:
+        """The paragraph from the edited line on as words, the new text in place of the old."""
+        gone = {t.key for t in matched}
+        words = [_Word()]
+        order = [(cell, n) for n, row in enumerate(rows) for cell in row.cells]
+        previous: tuple[Token, int] | None = None
+
+        def add(atom: _Atom, new_word: bool) -> None:
+            word = words[-1]
+            if (word.blanks and not atom.blank) or (new_word and (word.letters or word.blanks)):
+                word = _Word()
+                words.append(word)
+            (word.blanks if atom.blank else word.letters).append(atom)
+
+        for (token, show), row in order:
+            split = False
+            if previous is not None:
+                before, before_row = previous
+                split = (
+                    row != before_row or token.x - (before.x + before.width) > _WORD_GAP * self._em
+                )
+            if token.key in gone:
+                if token.key == matched[0].key:
+                    for n, atom in enumerate(self._new_atoms(codes)):
+                        add(atom, new_word=split and n == 0)
+                previous = (token, row)
+                continue
+            atom = _Atom(
+                token.raw,
+                token.width,
+                math.hypot(*token.advance),
+                self._is_blank(token, show),
+                token,
+                row,
+            )
+            add(atom, new_word=split)
+            if split and previous is not None and row != previous[1]:
+                words[-1].starts_row = row
+            previous = (token, row)
+        self._measure(words, matched)
+        return words
+
+    def _new_atoms(self, codes: bytes) -> list[_Atom]:
+        atoms: list[_Atom] = []
+        size = self._show.byte_width
+        for at in range(0, len(codes), size):
+            raw = codes[at : at + size]
+            advance, width = glyph_length(raw, self._show, self._page, self._width_cache)
+            blank = self._is_blank(Token(_NO_KEY, raw, 0.0, 0.0, 0.0, 0.0, ZERO), self._show)
+            atoms.append(_Atom(raw, width, advance, blank))
+        return atoms
+
+    def _measure(self, words: list[_Word], matched: list[Token]) -> None:
+        """Place the letters within each word, and find the space behind it."""
+        first, last = matched[0], matched[-1]
+
+        def step(a: _Atom, b: _Atom) -> float:
+            """From the start of ``a`` to the start of ``b``, kerning included."""
+            if a.token is not None and b.token is not None and a.row == b.row:
+                return b.token.x - a.token.x
+            if a.token is not None and b.token is None:
+                return first.x - a.token.x
+            return a.advance
+
+        for n, word in enumerate(words):
+            pen = 0.0
+            before: _Atom | None = None
+            for atom in [*word.letters, *word.blanks]:
+                if before is not None:
+                    pen += step(before, atom)
+                word.offsets.append(pen)
+                before = atom
+            if word.letters:
+                end = len(word.letters) - 1
+                word.width = word.offsets[end] + word.letters[end].width
+            following = next((w.letters[0] for w in words[n + 1 : n + 2] if w.letters), None)
+            word.space = self._space
+            if before is None:
+                continue
+            if word.blanks:
+                word.space = pen + before.width - word.width
+            if self._justified or following is None:
+                continue
+            old, new = before.token, following.token
+            if old is not None and (new is None or before.row == following.row):
+                word.space = pen + step(before, following) - word.width
+            elif old is None and new is not None and not word.blanks and new.y == last.y:
+                word.space = new.x - (last.x + last.width)
+
+    # Laying out ──────────────────────────────────────────────────────
+
+    def _lay_out(
+        self, rows: list[Row], words: list[_Word]
+    ) -> list[tuple[_Atom, float, int]] | None:
+        """Fill the lines from the edited one on.
+
+        Stops where a line begins with the word it began with before: from
+        there on nothing changes.
+        """
+        lines: list[list[_Word]] = [[]]
+        x, settled = rows[0].left, False
+        for word in words:
+            fresh = not lines[-1]
+            if not fresh and x + word.width > self._limit + EPS:
+                lines.append([])
+                x, fresh = self._left(rows, len(lines) - 1), True
+            if fresh and word.starts_row == len(lines) - 1:
+                settled = True
+                break
+            if word.width > self._limit - x + EPS:
+                return None  # longer than a line
+            lines[-1].append(word)
+            x += word.width + word.space
+
+        placed: list[tuple[_Atom, float, int]] = []
+        for row, line in enumerate(lines):
+            x = left = self._left(rows, row)
+            stretch = 0.0
+            if self._justified and len(line) > 1 and (settled or row < len(lines) - 1):
+                end = sum(w.width for w in line) + sum(w.space for w in line[:-1])
+                stretch = max(0.0, self._limit - EPS - left - end) / (len(line) - 1)
+            for word in line:
+                for atom, offset in zip([*word.letters, *word.blanks], word.offsets, strict=True):
+                    placed.append((atom, x + offset, row))
+                x += word.width + word.space + stretch
+        return placed
+
+    def _left(self, rows: list[Row], row: int) -> float:
+        return rows[min(row, len(rows) - 1)].left
+
+    def _on_one_row(self, matched: list[Token], rows: list[Row]) -> bool:
+        first = {t.key for t, _ in rows[0].cells}
+        return all(t.key in first for t in matched)
+
+    def _change(
+        self,
+        placed: list[tuple[_Atom, float, int]],
+        rows: list[Row],
+        lines: list[float],
+        matched: list[Token],
+    ) -> Change | None:
+        change = Change(drop={t.key for t in matched})
+        runs: list[Run] = []
+        base = matched[0].y - rows[0].y  # the match may itself be raised
+        first = matched[0].key
+        for atom, x, row in placed:
+            if atom.token is None:
+                y = lines[row] + base
+                if runs and runs[-1].y == y and abs(runs[-1].x + runs[-1].length - x) <= EPS:
+                    runs[-1].raw += atom.raw
+                    runs[-1].length += atom.advance
+                else:
+                    runs.append(Run(atom.raw, x, y, atom.advance))
+                continue
+            by = (x - atom.token.x, lines[row] - rows[atom.row].y)
+            if math.hypot(*by) > EPS:
+                change.move[atom.token.key] = by
+        change.new = NewText(first, runs)
+        return change
+
+    # What else is there ──────────────────────────────────────────────
+
+    def _free(self, rows: list[Row], lines: list[float], mine: set[Key]) -> bool:
+        """True when nothing foreign stands on the lines the paragraph will take."""
+        em = self._em
+        left = min(row.left for row in rows)
+        new_line = len(lines) > len(rows)
+        bottom, top = lines[-1] - (_AIR_BELOW if new_line else 0.2) * em, lines[0] + 0.65 * em
+        for show in self._text.shows.values():
+            for token in show.glyphs():
+                if token.key in mine or token.x >= self._limit or token.x + token.width <= left:
+                    continue
+                if token.y + 0.65 * show.height > bottom and token.y - 0.15 * show.height < top:
+                    return False
+        if not new_line:
+            return True
+        page = [float(v) for v in self._page.cropbox]
+        if bottom < max(page[1], self._show.clip_bottom):
+            return False
+        for box in self._text.drawn:
+            beside = box.x0 >= self._limit + CLEARANCE * em or box.x1 <= left
+            under = box.y1 <= bottom or box.y0 >= lines[len(rows) - 1] - 0.35 * em
+            holds = box.x0 <= left and box.x1 >= self._limit and box.y0 <= bottom
+            if not beside and not under and not holds:
+                return False
+        return True
+
+    def _carry_drawings(self, rows: list[Row], change: Change) -> dict[int, list[Any]] | None:
+        """Move underlines, backgrounds and links with the words they belong to."""
+        patch: dict[int, list[Any]] = {}
+        moved_links: list[tuple[Any, Vec]] = []
+        for box in self._text.drawn:
+            by = self._move_of(box, rows, change)
+            if by is None:
+                return None
+            if math.hypot(*by) > EPS:
+                if not can_move(self._text, box):
+                    return None
+                patch.update(shift_drawing(self._text, box, _plus(by[0]), _plus(by[1])))
+        for link in links(self._page):
+            by = self._move_of(link_box(link), rows, change)
+            if by is None:
+                return None
+            moved_links.append((link, by))
+        for link, by in moved_links:
+            if math.hypot(*by) > EPS:
+                shift_link(link, _plus(by[0]), _plus(by[1]))
+        return patch
+
+    def _move_of(self, box: Drawn, rows: list[Row], change: Change) -> Vec | None:
+        """The one move of all words ``box`` belongs to; ``None`` when they part."""
+        em = self._em
+        left = min(row.left for row in rows)
+        right = max(self._right(row.cells) for row in rows)
+        if box.x1 <= left - 0.5 * em or box.x0 >= right + 0.5 * em:
+            return (0.0, 0.0)
+        if box.x0 <= left + EPS and box.x1 >= right - EPS and box.y1 - box.y0 > 2 * em:
+            return (0.0, 0.0)  # a frame or background around the paragraph
+        moves: set[Vec] = set()
+        for row in rows:
+            if box.y1 < row.y - 0.35 * em or box.y0 > row.y + 0.75 * em:
+                continue
+            for token, _ in row.cells:
+                if box.x0 <= token.x + 0.5 * token.width <= box.x1:
+                    if token.key in change.drop:
+                        return None  # its new width is not known here
+                    dx, dy = change.move.get(token.key, (0.0, 0.0))
+                    moves.add((round(dx, 2), round(dy, 2)))
+        if len(moves) > 1:
+            return None
+        return moves.pop() if moves else (0.0, 0.0)
+
+
+def _plus(by: float) -> Callable[[float], float]:
+    return lambda value: value + by

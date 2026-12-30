@@ -747,7 +747,7 @@ class TestCrossFontResolverReuse:
                 wrong_resolver,
                 width_cache,
                 resolver_cache,
-                dry_run=True,
+                rewrap=False,
             )
         finally:
             pdf.close()

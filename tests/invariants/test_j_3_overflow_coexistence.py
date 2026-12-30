@@ -33,7 +33,7 @@ TABLE_PDF = str(CORPUS_DIR / "reportlab_table.pdf")
 # even when corpus details drift.
 OVERFLOW_INPUTS = [
     pytest.param(RESUME_PDF, "Aryan", "Aryan_BV_BV_BV_BV_BV", id="resume-extreme-expand"),
-    pytest.param(SIMPLE_PDF, "Test", "Test_Test_Test_Test_Test_Test", id="simple-extreme-expand"),
+    pytest.param(SIMPLE_PDF, "Test", "Test word " * 30, id="simple-extreme-expand"),
 ]
 
 

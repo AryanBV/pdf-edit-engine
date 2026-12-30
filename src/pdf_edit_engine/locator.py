@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import unicodedata
+from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 
@@ -230,13 +232,15 @@ class ContentStreamInterpreter:
         fill_color = self._tracker.fill_color or (0.0,)
 
         # Walk TJ array items sequentially for correct positioning
-        pending_tj: float = 0.0
         frag_idx = 0
         for item in tj_array:
-            if isinstance(item, (int, float)):
-                pending_tj += float(item)
+            if isinstance(item, (int, float, Decimal)):  # pikepdf reads "-12.5" as Decimal
+                self._tracker.apply_tj_displacement(float(item))
             elif isinstance(item, pikepdf.String):
                 raw = bytes(item)
+                # Every string counts, also one that shows nothing: the index is
+                # how ``surgeon`` finds the string again (``_nth_string_index``).
+                fragment, frag_idx = frag_idx, frag_idx + 1
                 if not raw:
                     continue
                 try:
@@ -246,9 +250,6 @@ class ContentStreamInterpreter:
                 if not decoded:
                     continue
                 byte_width = resolver.byte_width
-                # Apply pending TJ displacement before this fragment
-                if pending_tj != 0.0:
-                    self._tracker.apply_tj_displacement(pending_tj)
                 # Iterate by CID (byte_width chunks) to handle ligatures
                 self._walk_cids(
                     raw,
@@ -258,11 +259,9 @@ class ContentStreamInterpreter:
                     font_size,
                     fill_color,
                     idx,
-                    frag_idx,
+                    fragment,
                     chars,
                 )
-                pending_tj = 0.0
-                frag_idx += 1
 
         if chars:
             self._emit_text_element(idx, idx, chars, reconstructed.full_text)
@@ -338,6 +337,11 @@ class ContentStreamInterpreter:
         among the ligature sub-characters, keeping glyph advance correct.
         """
         num_cids = len(raw) // byte_width if byte_width > 0 else 0
+        # Glyph widths are in text space; positions are on the page.
+        a, b, c, d = self._tracker.text_to_page()
+        along = math.hypot(a, b)
+        x_scale = along * self._tracker.horizontal_scaling
+        height = abs(font_size) * (abs(a * d - b * c) / along if along else 0.0)
         for cid_idx in range(num_cids):
             offset = cid_idx * byte_width
             char_code = self._char_code(raw, cid_idx, byte_width)
@@ -363,8 +367,8 @@ class ContentStreamInterpreter:
                         unicode_char=ch,
                         page_x=pos[0],
                         page_y=pos[1],
-                        width=sub_width * font_size,
-                        height=font_size,
+                        width=sub_width * font_size * x_scale,
+                        height=height,
                         font_name=font_name,
                         font_size=font_size,
                         color=fill_color,
@@ -372,6 +376,7 @@ class ContentStreamInterpreter:
                         byte_position=offset,
                         tj_fragment_index=frag_idx,
                         rendering_mode=self._tracker.text_rendering_mode,
+                        x_scale=x_scale,
                     )
                 )
                 # Advance only on the last sub-character of the ligature
@@ -396,11 +401,11 @@ class ContentStreamInterpreter:
         text_content: str,
     ) -> None:
         """Create and append a text ContentElement."""
-        font_size = chars[0].font_size if chars else 1.0
+        height = chars[0].height
         x0 = min(c.page_x for c in chars)
-        y0 = min(c.page_y for c in chars) - font_size * 0.25
+        y0 = min(c.page_y for c in chars) - height * 0.25
         x1 = max(c.page_x + c.width for c in chars)
-        y1 = max(c.page_y for c in chars) + font_size * 0.75
+        y1 = max(c.page_y for c in chars) + height * 0.75
         self._elements.append(
             ContentElement(
                 type="text",
@@ -678,7 +683,7 @@ def _group_into_lines(elements: list[ContentElement]) -> list[str]:
             if chars:
                 last_c = chars[-1]
                 prev_end_x = last_c.page_x + last_c.width
-                prev_font_size = chars[0].font_size
+                prev_font_size = chars[0].height
         result.append("".join(line_parts))
     return result
 
@@ -867,7 +872,7 @@ def _build_flat_string(
 
         elem_y = elem.bbox[3]  # top of bbox
         elem_x = chars[0].page_x
-        font_size = chars[0].font_size
+        font_size = chars[0].height  # the size on the page, as the positions are
         # See _group_into_lines for the symmetric-min rationale.
         threshold = max(min(prev_font_size, font_size) * 0.5, 2.0)
 
@@ -1105,11 +1110,11 @@ def find(
                     continue
 
                 # Bounding box
-                fs = real_chars[0].font_size
+                height = real_chars[0].height
                 x0 = min(c.page_x for c in real_chars)
-                y0 = min(c.page_y for c in real_chars) - fs * 0.25
+                y0 = min(c.page_y for c in real_chars) - height * 0.25
                 x1 = max(c.page_x + c.width for c in real_chars)
-                y1 = max(c.page_y for c in real_chars) + fs * 0.75
+                y1 = max(c.page_y for c in real_chars) + height * 0.75
 
                 # FontInfo from first character
                 first_font = real_chars[0].font_name
@@ -1241,7 +1246,7 @@ def get_text_layout(
                         x=x0,
                         y=y0,
                         width=width,
-                        height=f_size,
+                        height=elem.characters[0].height if elem.characters else f_size,
                         font_name=f_name,
                         font_size=f_size,
                         page=elem.page,

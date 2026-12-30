@@ -1402,7 +1402,8 @@ def test_inv_g_10_crossline_korean_reflow_preserves_word_space_e2e(tmp_path: Pat
     # measuring the CROSS-LINE "\n" join (its stated intent), not wrap geometry.
     line1 = "프로젝트 관리자"
     line2 = "김철수 수석 책임 연구원 최종 보고서 자료 검토 완료"
-    new_line1 = "프로젝트 수석 책임 관리자"
+    # Long enough to fill the line: text that fits on it is not reflowed.
+    new_line1 = "프로젝트 " + "수석 책임 " * 12 + "관리자"
     new_line2 = "김철수 수석 책임 연구원 최종"
     corpus = line1 + line2 + new_line1 + new_line2
     src = tmp_path / "crossline_korean_src.pdf"

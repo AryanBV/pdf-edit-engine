@@ -8,7 +8,17 @@ from typing import Literal, get_args
 
 @dataclass
 class TextCharacter:
-    """A single character extracted from a PDF with position and font metadata."""
+    """A single character extracted from a PDF with position and font metadata.
+
+    ``page_x``, ``page_y``, ``width`` and ``height`` are page units, so they can
+    be added and compared. ``font_size`` is the size the file writes in ``Tf``;
+    on a page that is itself scaled (every file Chrome prints) the letters come
+    out at another size, and ``height`` is that size.
+
+    ``x_scale`` is how many page units one unit of text space covers along the
+    line: text matrix, page matrix and ``Tz`` together. It turns widths taken
+    from the font into widths on the page.
+    """
 
     unicode_char: str
     page_x: float
@@ -22,6 +32,7 @@ class TextCharacter:
     byte_position: int
     tj_fragment_index: int | None
     rendering_mode: int = 0
+    x_scale: float = 1.0
 
 
 @dataclass
