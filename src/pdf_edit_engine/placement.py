@@ -150,7 +150,7 @@ def delete_text(
     return edit.delete(characters)
 
 
-def line_has_room(
+def stays_on_its_line(
     ops: _Ops,
     page: pikepdf.Page,
     characters: list[TextCharacter],
@@ -159,9 +159,13 @@ def line_has_room(
     width_cache: GlyphWidthCache,
     resolver_cache: FontResolverCache,
 ) -> bool:
-    """True when the line the match stands on can get ``growth`` longer as it is."""
+    """True when a match that gets ``growth`` longer is no matter for its paragraph.
+
+    Either the line has the room, or there is no paragraph: other columns stand
+    on the same line.
+    """
     edit = _Edit(ops, page, resolver, width_cache, resolver_cache, None)
-    return edit.fits(characters, growth)
+    return edit.stays(characters, growth)
 
 
 def _split_lines(characters: list[TextCharacter]) -> list[list[TextCharacter]]:
@@ -312,14 +316,16 @@ class _Edit:
         text = self._read()
         return left == [t.raw for i in text.shows for t in text.shows[i].glyphs()]
 
-    def fits(self, characters: list[TextCharacter], growth: float) -> bool:
-        """True when the line of the match can get ``growth`` longer."""
+    def stays(self, characters: list[TextCharacter], growth: float) -> bool:
+        """See :func:`stays_on_its_line`."""
         text = self._read()
         matched = self._find(text, characters)
         show = text.shows[matched[0].key[0]]
         if not show.upright:
             return False
         line = _Line(text, self._page, show, matched)
+        if line.beside_columns:
+            return True
         room = line.room()
         if not line.leftwards:
             edge = column_edge(
@@ -480,6 +486,7 @@ class _Line:
         self._matched = {t.key for t in matched}
         self.before: list[Token] = []  # the sentence up to the edit
         self.behind: list[Token] = []  # and after it
+        self.beside_columns = False  # other text stands on the same line
         self._stop = math.inf  # the first thing on the right that stays
         self._wall = -math.inf  # the last thing on the left
         self._tied: list[Drawn] = []
@@ -563,6 +570,7 @@ class _Line:
             follows = (token.key[0], token.key[1] or 0, token.key[2]) > self._last
             if token.x - right > SENTENCE_GAP * em or not self._joins(token, show) or not follows:
                 self._stop = token.x
+                self.beside_columns = True
                 break
             self.behind.append(token)
             right = max(right, token.x + token.width)
@@ -572,6 +580,7 @@ class _Line:
             end = token.x + token.width
             if left - end > SENTENCE_GAP * em or not self._joins(token, show):
                 self._wall = end
+                self.beside_columns = True
                 break
             self.before.append(token)
             left = min(left, token.x)
