@@ -321,6 +321,7 @@ class _Edit:
         text = self._read()
         matched = self._find(text, characters)
         show = text.shows[matched[0].key[0]]
+        matched = _on_first_line(matched, show)
         if not show.upright:
             return False
         line = _Line(text, self._page, show, matched)
@@ -351,8 +352,7 @@ class _Edit:
         if not all(show.upright for show in shows):
             return None
         codes = self._encode(new_text)
-        first_line = [t for t in matched if abs(t.y - matched[0].y) <= 0.5 * shows[0].height]
-        line = _Line(text, self._page, shows[0], first_line)
+        line = _Line(text, self._page, shows[0], _on_first_line(matched, shows[0]))
         if not self._carry_over(text, matched, codes, line.limit):
             return None
         _, visible = glyph_length(codes, shows[0], self._page, self._width_cache)
@@ -425,6 +425,10 @@ class _Edit:
         else:
             right = line.place(growth, 1.0)(matched[0].x) + visible
         return Placement(old_width, visible, squeeze, rotated, right=right)
+
+
+def _on_first_line(matched: list[Token], show: Show) -> list[Token]:
+    return [t for t in matched if abs(t.y - matched[0].y) <= 0.5 * show.height]
 
 
 def _splice(
@@ -597,10 +601,9 @@ class _Line:
         tokens = [t for s in self._text.shows.values() if s.upright for t in s.glyphs()]
         page_left, page_right = min(t.x for t in tokens), max(t.x + t.width for t in tokens)
         width = self._right - self._left
-        if width > 0.5 * (page_right - page_left) and page_right - page_left > width + self._em:
-            wide = True
-        else:
-            wide = False
+        # Half the text's width or more is a line of a paragraph, not a number.
+        area = page_right - page_left
+        wide = area > width + self._em and width > 0.5 * area
         others = [
             column
             for row in self._text.rows(self._em)
