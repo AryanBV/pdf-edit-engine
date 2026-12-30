@@ -27,6 +27,7 @@ from pdf_edit_engine.errors import FontStreamTooLargeError, OperatorError
 from pdf_edit_engine.fonts import _FONT_EXTEND_FAIL_EXCS
 from pdf_edit_engine.locator import _build_index, _resolve_pages
 from pdf_edit_engine.models import ContentElement, Degradation, EditResult, FidelityReport
+from pdf_edit_engine.pagetext import final_matrix
 from pdf_edit_engine.reflow import (
     _build_replacement_ops,
     _expand_to_bt_et,
@@ -318,6 +319,53 @@ def _inline_image_in_indices(ops: _Ops, removal_set: set[int]) -> bool:
         if op_str in _INLINE_IMAGE_OPS:
             return True
     return False
+
+
+_NOT_NEUTRAL = "page_matrix_not_neutral"
+
+
+def _in_page_units(ctm: tuple[float, ...]) -> bool:
+    """True when coordinates written into the content stream are page coordinates."""
+    return all(
+        abs(have - want) < 1e-3
+        for have, want in zip(ctm, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0), strict=True)
+    )
+
+
+def _refuse_scaled_page(original_text: str, new_text: str) -> EditResult:
+    """Refuse to write a block where page coordinates would mean another place.
+
+    Chrome scales and flips every page it prints. Text written there in page
+    coordinates ends up off the page, which is no success.
+    """
+    return EditResult(
+        success=False,
+        original_text=original_text,
+        new_text=new_text,
+        font_action="kept",
+        warnings=[
+            "Blocks cannot be written on a scaled, flipped or shifted page; "
+            "use replace() for text on it.",
+        ],
+        fidelity_report=FidelityReport(
+            font_substituted=None,
+            overflow_detected=False,
+            reflow_applied=False,
+            glyphs_missing=[],
+            degradations=[
+                Degradation(
+                    kind="rotated_text_unsupported",
+                    detail=_NOT_NEUTRAL,
+                    severity="warning",
+                )
+            ],
+        ),
+    )
+
+
+def _was_refused(result: EditResult) -> bool:
+    """True for a result of :func:`_refuse_scaled_page`: nothing may change then."""
+    return any(d.detail == _NOT_NEUTRAL for d in result.fidelity_report.degradations)
 
 
 def _get_op_str(inst: Any) -> str:
@@ -1265,6 +1313,10 @@ def _replace_block_on_page(
             bbox[3],
         )
 
+    if not all(_in_page_units(e.graphics_state.ctm) for e in matched_elems):
+        shown = " ".join(e.text_content for e in matched_elems if e.text_content)
+        return (_refuse_scaled_page(shown, new_text), 0.0, bbox[3])
+
     # Detect body font (most common in region)
     font_size_was_auto = font_size is None
     det_name, det_size, fill_color = _detect_font_from_elements(matched_elems)
@@ -1859,6 +1911,8 @@ def replace_block(
             line_height=line_height,
             fit=fit,
         )
+        if _was_refused(result):
+            return result
         # INV-W0-7: orphan-annotation cleanup must run regardless of
         # whether _replace_block_on_page found text to surgery. A bbox
         # may contain only annotations (no content stream text), and
@@ -2000,7 +2054,8 @@ def batch_replace_block(
                     prev_last_line_y = last_y
                 results.append((orig_idx, result))
                 # INV-W0-7: orphan-annotation cleanup per bbox.
-                _remove_orphaned_annotations(page_obj, bbox, new_text)
+                if not _was_refused(result):
+                    _remove_orphaned_annotations(page_obj, bbox, new_text)
 
             # Net shift: adjust content below the region.
             # Measure the ACTUAL gap from the last rendered line to the
@@ -2064,7 +2119,8 @@ def batch_replace_block(
                 results.append((orig_idx, result))
                 # INV-W0-7: clean up orphan annotations regardless of
                 # whether the per-bbox surgery hit content.
-                _remove_orphaned_annotations(page_obj, adjusted_bbox, new_text)
+                if not _was_refused(result):
+                    _remove_orphaned_annotations(page_obj, adjusted_bbox, new_text)
 
         # E.6: surface the batch-path line-height compression on each result.
         # 0.95 == the same 5% deadzone the kerning Algo-A decision uses.
@@ -2175,6 +2231,10 @@ def insert_text_block(
                 font_name = font_counts.most_common(1)[0][0]
             else:
                 raise OperatorError("No fonts found on page for insertion")
+
+        # The block goes to the end of the stream, under the matrix in force there.
+        if not _in_page_units(final_matrix(_parse_content_stream(page_obj, context="insert"))):
+            return _refuse_scaled_page("", text)
 
         # Determine fill color from first text element
         fill_color: tuple[float, ...] | None = None
@@ -2501,8 +2561,19 @@ def delete_block(
 
         # Shift content up to close the gap
         warnings: list[str] = []
+        gap_degradations: list[Degradation] = []
         deleted_height = bbox[3] - bbox[1]
-        if close_gap and deleted_height > 0:
+        if close_gap and not all(_in_page_units(e.graphics_state.ctm) for e in matched_elems):
+            # The shift below moves coordinates as if they were the page's.
+            warnings = ["The gap was left open: the page is scaled, flipped or shifted"]
+            gap_degradations.append(
+                Degradation(
+                    kind="positioning_adjustment_skipped",
+                    detail=f"gap={deleted_height:.1f}pt,page_matrix_not_neutral",
+                    severity="warning",
+                )
+            )
+        elif close_gap and deleted_height > 0:
             # Shift content below the deleted region UP
             # y_threshold = bbox[1] (bottom of deleted region)
             # delta_y = -deleted_height (negative = shift up)
@@ -2588,7 +2659,11 @@ def delete_block(
                 overflow_detected=overflow,
                 reflow_applied=False,
                 glyphs_missing=[],
-                degradations=[*overflow_degradations, *deletion_degradations],
+                degradations=[
+                    *overflow_degradations,
+                    *gap_degradations,
+                    *deletion_degradations,
+                ],
             ),
         )
         _surface_linearization_dropped(delete_result, main_lin_log)

@@ -952,3 +952,43 @@ def test_a_lone_centred_line_grows_on_both_sides(tmp_path: Path, out: Path) -> N
     assert edit(source, out, "Anna Jacob", "Alexandra Jacob") == []
     left, right = span(line_of(out, "Alexandra"), "Alexandra Jacob")
     assert (left + right) / 2 == pytest.approx(200, abs=TOLERANCE)
+
+
+# ── Blocks ────────────────────────────────────────────────────────────
+
+LAST_PARAGRAPH = (40.0, 170.0, 390.0, 255.0)
+
+
+def test_chrome_block_edits_never_claim_a_success_they_did_not_have(out: Path) -> None:
+    """They write page coordinates into the page's own, scaled ones: the new text came
+    out nowhere on the page and the result said success."""
+    from pdf_edit_engine import batch_replace_block, insert_text_block, replace_block
+
+    new = "The boxes leave on Friday."
+    for result in (
+        replace_block(str(CHROME), 0, LAST_PARAGRAPH, new, str(out)),
+        insert_text_block(str(CHROME), 0, 45.0, 120.0, new, str(out)),
+    ):
+        assert not result.success
+        assert [d.kind for d in result.fidelity_report.degradations] == ["rotated_text_unsupported"]
+        assert "scaled" in result.warnings[0]
+        assert not out.exists()
+    [refused] = batch_replace_block(str(CHROME), 0, [(LAST_PARAGRAPH, new)], str(out))
+    assert not refused.success
+    assert [(g.text, g.x0, g.y) for g in glyphs(out)] == [
+        (g.text, g.x0, g.y) for g in glyphs(CHROME)
+    ]
+
+
+def test_chrome_a_deleted_block_leaves_everything_else_where_it_was(out: Path) -> None:
+    from pdf_edit_engine import delete_block
+
+    result = delete_block(str(CHROME), 0, LAST_PARAGRAPH, str(out))
+    assert result.success
+    assert [d.kind for d in result.fidelity_report.degradations] == [
+        "positioning_adjustment_skipped"
+    ]
+    before, after = glyphs(CHROME), glyphs(out)
+    kept = [g for g in before if g.y > LAST_PARAGRAPH[3]]
+    assert text(after) == text(kept)
+    assert [(g.x0, g.y) for g in after] == [(g.x0, g.y) for g in kept]

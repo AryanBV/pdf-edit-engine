@@ -46,11 +46,19 @@ this module are an architectural violation that breaks INV-L-1 (translated excep
 | reflow   | ✓       | ✓         |              |
 | structural | ✓     | (via reflow) |           |
 | wrapper  | ✓       |           |              |
+| pagetext, placement, rewrap | ✓ | |              |
+| encoding, widths | ✓ |          | data tables only |
 
 `reflow` writes content streams (pikepdf) using widths measured by
 fonttools. `structural` orchestrates locator + reflow + surgeon helpers
 for bbox-based edits and inherits their dependencies. Do NOT introduce
-pdfminer.six anywhere outside `locator`.
+pdfminer.six anywhere outside `locator`; `encoding` and `widths` use its
+tables only (glyph names, metrics of the standard 14 fonts).
+
+**Where words land**: `pagetext` reads a page into glyphs with their place on
+it and writes a change back; `placement` decides on one line, `rewrap` on a
+paragraph. They work in page units. Never judge "rotated" or a size from `Tm`
+alone: Chrome flips and scales the page and flips the text back.
 
 ## Coding Conventions
 

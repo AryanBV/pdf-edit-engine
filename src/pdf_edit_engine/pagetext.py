@@ -141,6 +141,16 @@ def text_frame(ops: _Ops, index: int) -> TextFrame:
     return TextFrame(linear, neutral)
 
 
+def final_matrix(ops: _Ops) -> tuple[float, ...]:
+    """Page matrix in force after the last instruction, where appended text lands."""
+    tracker = GraphicsStateTracker()
+    for inst in expand(ops):
+        op = _op(inst)
+        if op in ("cm", "q", "Q"):
+            tracker.process_operator(op, _operands(inst))
+    return tracker.ctm
+
+
 def _is_upright(linear: Linear) -> bool:
     a, b, _, _ = linear
     return a > 0 and abs(b) <= 1e-3 * a

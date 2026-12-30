@@ -4,6 +4,59 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+New words land where a person would put them. In files printed by Chrome they
+used to come out squeezed to about 77 percent, even when they were as wide as
+the old ones, and longer text was refused there without an output file.
+
+### Changed
+
+- **New words keep the width their font gives them.** The words after them in
+  the same sentence move along, with their underlines, backgrounds and links.
+  Columns, borders and everything else stay where they are. Before, the new
+  text was squeezed or stretched (`Tz`) into the space of the old text.
+- **Alignment is kept.** A sum in a right-aligned column grows to the left, a
+  centred title to both sides.
+- **Full lines carry words over to the next line** on every page that is
+  scaled, flipped or shifted, which includes all files Chrome prints. The
+  glyphs themselves move, so bold words and links inside the paragraph
+  survive, and justified text stays justified. `reflow_applied` is set.
+- **Text that fits on its line stays on it.** On plain pages (reportlab) longer
+  text always went through `reflow_paragraph`, which broke titles into several
+  lines and ran table rows together. That now happens only for lines that are
+  really full.
+- **A squeeze is the last resort** and is spread over the whole line. It is
+  still reported as `kerning_compressed` below 95 percent. `kerning_widened`
+  now occurs on rotated text only.
+- `TextCharacter.width` and `.height`, match and block boxes are page units
+  now, also on scaled pages; `font_size` stays the size the file writes. New
+  field `TextCharacter.x_scale` (default 1.0) relates the two.
+
+### Fixed
+
+- Widths: a CIDFont's `/DW` was ignored, and the standard 14 fonts without
+  `/Widths` were measured as 600 for every letter.
+- The words after an edit moved the wrong way: a longer word pulled the next
+  one on top of itself. INV-POS-1 had pinned that direction and is corrected.
+- A shorter word stretched the whole line when the line was one operator.
+- `batch_replace` and `replace_all` lost edits already made on a page when a
+  later edit on it was re-wrapped, while reporting them as successful.
+- Re-wrapping on a page scaled or shifted by `cm` put the paragraph in another
+  place at another size.
+- The `'` and `"` operators: an edit moved the line up onto the one before it,
+  or was not written at all.
+- Decimal spacing in `TJ` arrays was ignored, and an empty string in an array
+  made a valid match look stale.
+- Letters added to a font were invisible when they are built from parts the
+  subset had emptied. In Calibri those are "6", "8" and "%".
+- `replace_block` and `insert_text_block` reported success on pages printed by
+  Chrome while the new text was nowhere on the page. They refuse such pages now;
+  `delete_block` leaves the gap open there instead of moving other lines.
+- A deletion succeeds only if the page, read again, shows everything but the
+  deleted characters.
+- The letters of a ligature have their own positions instead of sharing one.
+
 ## [0.2.0] — 2026-06-02
 
 Editing-depth release. v0.2.0 widens the set of PDFs the engine can edit

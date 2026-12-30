@@ -92,8 +92,8 @@ should treat unknown kinds as opaque, not crash):
 | Kind | Severity | Meaning |
 |---|---|---|
 | `font_extension_failed` | error | Replacement needs glyphs the engine couldn't add to the font. |
-| `kerning_compressed` | warning | `Tz` factor < 95 — replacement is ≥5% wider than original. |
-| `kerning_widened` | info | `Tz` factor > 105 — replacement is ≥5% narrower than original. |
+| `kerning_compressed` | warning | `Tz` factor < 95 — no room for the new text, so its line was set tighter. |
+| `kerning_widened` | info | `Tz` factor > 105 — rotated text only: the shorter replacement was stretched to the old width. |
 | `heading_font_dropped` | warning | A heading font couldn't encode the text; fell back to body font. |
 | `marker_font_dropped` | warning | A list-marker font couldn't encode the bullet; fell back to body font. |
 | `paragraph_detection_low_confidence` | info | Detector flagged a possible table-cell merge (S5 signal). |
@@ -146,7 +146,7 @@ preserve glyph identity).
 | Category | Functions | Description |
 |----------|-----------|-------------|
 | Search | `find`, `get_text`, `get_text_layout`, `get_fonts`, `extract_bbox_text` | Locate text with operator-level precision, extract positioned blocks |
-| Replace | `replace`, `replace_all`, `batch_replace` | Format-preserving replacement with kerning distribution |
+| Replace | `replace`, `replace_all`, `batch_replace` | Format-preserving replacement; the rest of the sentence follows, columns and alignment stay |
 | Structural | `replace_block`, `batch_replace_block`, `delete_block`, `insert_text_block` | Bbox-based content block operations |
 | Fonts | `analyze_subset`, `can_render`, `extend_subset` | Two-tier font extension (CMap-only fast path + Tier 1.5 in-place glyph injection) |
 | Reflow | `detect_paragraphs`, `reflow_paragraph` | Paragraph detection and greedy line-breaking |
@@ -189,9 +189,9 @@ For structural editing, annotations, reflow, and all 15 PDF operations, see the 
 
 1. **Index** — `find()` interprets content stream operators (BT/ET blocks), tracking graphics state through each page
 2. **Match** — Characters assembled into a string; position-aware matching locates the target across split operators
-3. **Encode** — Replacement text encoded using the font's CID mapping (Identity-H) or byte encoding (WinAnsi), with micro-kerning distributed across glyphs to match original text width
+3. **Encode** — Replacement text encoded using the font's CID mapping (Identity-H) or byte encoding (WinAnsi), at the width the font gives it
 4. **Extend** — If new text needs glyphs not in the font's CMap, the subset is extended: CMap-only when glyphs exist in the font binary, Tier 1.5 in-place glyph injection (the existing `/FontFile2` is loaded with fontTools, the missing glyph outline is appended, and the font is re-serialized) when they don't. Tier 1.5 preserves every pre-existing CID → glyph mapping
-5. **Reflow** — If replacement is wider than the original, the containing paragraph is reflowed with greedy line breaking
+5. **Place** — The rest of the sentence moves by the change in width, with its underlines and links. When the line is full, words are carried over to the next one
 6. **Serialize** — Modified operators re-serialized via `pikepdf.unparse_content_stream()` and saved
 
 <details>
@@ -217,7 +217,7 @@ For structural editing, annotations, reflow, and all 15 PDF operations, see the 
 
 **locator** — Text search using pdfminer.six for extraction and pikepdf for content stream correlation.
 
-**surgeon** — Content stream modification with Identity-H CID encoding and kerning-aware replacement.
+**surgeon** — Content stream modification with Identity-H CID encoding. `placement` and `rewrap` decide where the words of an edited line go, on the page as `pagetext` reads it.
 
 **fonts** — Font analysis and subset extension. Two-tier: CMap-only fast path when glyphs exist in embedded font; Tier 1.5 in-place glyph injection (preserves pre-existing CIDs) when they don't.
 

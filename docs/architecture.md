@@ -103,6 +103,14 @@ guard), builds replacement operators, handles encoding (Identity-H
 CID + WinAnsi byte), and calls `fonts.extend_subset` if needed.
 Public surface: `replace`, `replace_all`, `batch_replace`.
 
+**`pagetext.py`**, **`placement.py`**, **`rewrap.py`** — Where the
+words of an edited line go. `pagetext` reads a page into glyphs with
+their place on it, in page units, and writes a change back into the
+operators that place them. `placement` decides on one line: what
+follows the edit, which columns stay, how the line is aligned, what
+underline or link belongs to it. `rewrap` carries words to the next
+line when theirs is full, or declines. Used by `surgeon`.
+
 **`fonts.py`** — Font subset analysis and extension. Two-tier:
 CMap-only fast path when the new glyph already exists in the
 embedded font; **Tier 1.5 in-place glyph injection** (loads the
