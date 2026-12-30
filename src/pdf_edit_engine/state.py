@@ -244,6 +244,11 @@ class GraphicsStateTracker:
         a, b, c, d, e, f = self._text_matrix
         self._text_matrix = (a, b, c, d, tx * a + e, tx * b + f)
 
+    def advance_by(self, tx: float) -> None:
+        """Advance the text position by ``tx`` text units: many glyphs in one step."""
+        a, b, c, d, e, f = self._text_matrix
+        self._text_matrix = (a, b, c, d, tx * a + e, tx * b + f)
+
     def snapshot(self) -> GraphicsStateSnapshot:
         """Capture the current graphics state as an immutable snapshot.
 

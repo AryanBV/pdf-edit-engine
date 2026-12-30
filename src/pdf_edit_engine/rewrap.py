@@ -36,7 +36,6 @@ from pdf_edit_engine.pagetext import (
     glyph_length,
     link_box,
     links,
-    rows_of,
     shift_drawing,
     shift_link,
 )
@@ -237,7 +236,7 @@ class _Rewrap:
 
     def _paragraph(self, matched: list[Token]) -> tuple[list[Row], float]:
         """The lines from the edited one down that its words may flow into, and the leading."""
-        rows = rows_of(self._text, self._em)
+        rows = self._text.rows(self._em)
         at = next(
             n for n, row in enumerate(rows) if any(t.key == matched[0].key for t, _ in row.cells)
         )

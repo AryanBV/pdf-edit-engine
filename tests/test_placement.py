@@ -171,6 +171,32 @@ def test_the_engine_measures_chrome_glyphs_like_pdfminer_does() -> None:
         assert a.page_x + a.width == pytest.approx(b.x1, abs=TOLERANCE), a.unicode_char
 
 
+def test_a_word_with_a_ligature_reads_as_one_word(tmp_path: Path) -> None:
+    """Both letters of "ft" used to stand at the same place, so the word seemed to
+    end half a glyph early and a space was read into it: "aft er"."""
+    from pdf_edit_engine import get_text
+
+    def stream(font: EmbeddedFont) -> str:
+        return (
+            "q 0.75 0 0 0.75 0 0 cm BT /F1 16 Tf 1 0 0 1 53 133 Tm "
+            f"{show(font, 'a')} {font.advance('a', 16):.4f} 0 Td {show(font, 'M')} "
+            f"{font.advance('M', 16):.4f} 0 Td {show(font, 'er')} ET Q"
+        )
+
+    source = tmp_path / "in.pdf"
+    font = build_placed_text_pdf(source, stream)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        type0 = pdf.pages[0].Resources.Font.F1
+        cmap, code = type0.ToUnicode.read_bytes().decode(), f"<{font.encode('M')}>"
+        assert f"{code} <004D>" in cmap
+        cmap = cmap.replace(f"{code} <004D>", f"{code} <00660074>")  # the M shows an "ft"
+        type0.ToUnicode = pdf.make_stream(cmap.encode())
+        pdf.save(source)
+    assert get_text(str(source)).strip() == "after"
+    first, second = (c for c in find(str(source), "ft")[0].characters)
+    assert second.page_x == pytest.approx(first.page_x + first.width, abs=TOLERANCE)
+
+
 def test_the_bounding_box_of_a_match_ends_where_the_word_ends() -> None:
     box = find(str(CHROME), "30 days")[0].bounding_box
     left, right = span(line_of(CHROME, "30 days"), "30 days")

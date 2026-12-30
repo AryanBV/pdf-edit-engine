@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from pdf_edit_engine.encoding import FontResolverCache
-    from pdf_edit_engine.widths import GlyphWidthCache
+    from pdf_edit_engine.widths import GlyphWidthCache, GlyphWidths
 
 _Ops = list[Any]
 Vec = tuple[float, float]
@@ -54,6 +54,39 @@ CLEARANCE = 0.25  # air kept in front of whatever does not move
 EPS = 0.005  # points; below this a correction is noise
 
 
+class Instruction:
+    """One content-stream instruction, converted from pikepdf once.
+
+    A page is read again after every edit, and asking pikepdf for operands
+    costs more than everything done with them.
+    """
+
+    __slots__ = ("_pieces", "last_read", "name", "operands", "operator")
+
+    def __init__(self, operands: list[Any], operator: Any) -> None:
+        self.operands = operands
+        self.operator = operator
+        self.name = str(operator)
+        self._pieces: list[bytes | float] | None = None
+        # The text state it was last read under, with what it showed then.
+        self.last_read: tuple[tuple[object, ...], Show, float] | None = None
+
+    @property
+    def pieces(self) -> list[bytes | float]:
+        """What a show operator shows: strings as bytes, spacing as numbers."""
+        if self._pieces is None:
+            shown = self.operands[0] if self.name == "TJ" else self.operands[-1:]
+            self._pieces = [
+                bytes(item) if isinstance(item, pikepdf.String) else float(item) for item in shown
+            ]
+        return self._pieces
+
+
+def instructions(ops: _Ops) -> _Ops:
+    """Parsed instructions of a page in the form this module reads fastest."""
+    return [Instruction(list(inst.operands), inst.operator) for inst in ops]
+
+
 class Bundle(list[Any]):
     """Several instructions that took the place of one.
 
@@ -65,13 +98,12 @@ class Bundle(list[Any]):
 
 
 def expand(ops: _Ops) -> _Ops:
-    """Return the instruction list with every :class:`Bundle` written out."""
+    """Return the plain instruction list: what pikepdf writes and others read."""
     flat: _Ops = []
-    for inst in ops:
-        if isinstance(inst, Bundle):
-            flat.extend(inst)
-        else:
-            flat.append(inst)
+    for slot in ops:
+        for inst in slot if isinstance(slot, Bundle) else [slot]:
+            known = isinstance(inst, Instruction)
+            flat.append((inst.operands, inst.operator) if known else inst)
     return flat
 
 
@@ -194,13 +226,25 @@ class PageText:
     moves: dict[int, tuple[Linear, Linear]]  # text to page, user space to page
     paths: dict[int, tuple[float, ...]]  # matrix each path operator runs under
     drawn: list[Drawn]
+    _rows: dict[float, list[Row]] = field(default_factory=dict)
+
+    def rows(self, em: float) -> list[Row]:
+        """All upright text of the page as lines, top to bottom (:func:`_rows_of`)."""
+        if em not in self._rows:
+            self._rows[em] = _rows_of(self, em)
+        return self._rows[em]
 
 
 def _op(inst: Any) -> str:
+    if isinstance(inst, Instruction):
+        return inst.name
     return str(inst.operator if hasattr(inst, "operator") else inst[1])
 
 
 def _operands(inst: Any) -> list[Any]:
+    """The operands; copy before changing them."""
+    if isinstance(inst, Instruction):
+        return inst.operands
     return list(inst.operands if hasattr(inst, "operands") else inst[0])
 
 
@@ -212,8 +256,8 @@ def _number(value: float) -> Decimal | int:
     return Decimal(f"{rounded:.4f}")
 
 
-def _instruction(operator: str, *operands: object) -> tuple[list[object], pikepdf.Operator]:
-    return (list(operands), pikepdf.Operator(operator))
+def _instruction(operator: str, *operands: object) -> Instruction:
+    return Instruction(list(operands), pikepdf.Operator(operator))
 
 
 def _solve(linear: Linear, vector: Vec) -> Vec:
@@ -232,6 +276,7 @@ def read_page(
 ) -> PageText:
     """Walk the instructions once and record where everything lands."""
     tracker = GraphicsStateTracker()
+    fonts = _Fonts(page, resolver_cache, width_cache)
     text = PageText(ops, {}, {}, {}, [])
     clip = (math.inf, -math.inf)  # right and bottom edge
     clips: list[tuple[float, float]] = []
@@ -242,7 +287,7 @@ def read_page(
     for i, inst in enumerate(ops):
         op = _op(inst)
         if op in _SHOW:
-            show = _read_show(i, inst, op, tracker, page, resolver_cache, width_cache, clip)
+            show = _read_show(i, inst, op, tracker, fonts, clip)
             if show is not None:
                 text.shows[i] = show
             if op in _NEXT_LINE_SHOW:
@@ -305,12 +350,10 @@ def _path_points(op: str, operands: list[Any], ctm: tuple[float, ...]) -> list[t
 
 def _read_show(
     index: int,
-    inst: Any,
+    inst: Instruction,
     op: str,
     tracker: GraphicsStateTracker,
-    page: pikepdf.Page,
-    resolver_cache: FontResolverCache,
-    width_cache: GlyphWidthCache,
+    fonts: _Fonts,
     clip: tuple[float, float],
 ) -> Show | None:
     """Read one show operator; ``None`` when its font cannot be read."""
@@ -320,59 +363,98 @@ def _read_show(
         tracker.process_operator("Tc", operands[1:2])
     if op in _NEXT_LINE_SHOW:
         tracker.process_operator("T*", [])
-    font = tracker.font_name
     linear = tracker.text_to_page()
-    if font is None or not operands or abs(linear[0] * linear[3] - linear[1] * linear[2]) < 1e-9:
+    a, b, c, d = linear
+    font = fonts.get(tracker.font_name)
+    if font is None or not operands or abs(a * d - b * c) < 1e-9:
         return None
-    try:
-        byte_width = resolver_cache.get_resolver(page, font).byte_width
-    except (KeyError, TypeError, ValueError):
-        return None
+    byte_width, widths = font
 
+    size, scaling = tracker.font_size, tracker.horizontal_scaling
+    char_spacing, word_spacing = tracker.char_spacing, tracker.word_spacing
+    x, y = tracker.get_text_position()
+    line = tracker.line_origin()
+    state = (
+        *(index, x, y, line, linear, size, scaling, char_spacing, word_spacing),
+        *(tracker.font_name, id(widths), clip),
+    )
+    if inst.last_read is not None and inst.last_read[0] == state:
+        _, show, gone = inst.last_read
+        tracker.advance_by(gone)
+        return show
     show = Show(
         index=index,
         linear=linear,
-        line=tracker.line_origin(),
-        size=tracker.font_size,
-        char_spacing=tracker.char_spacing,
-        word_spacing=tracker.word_spacing,
-        scaling=tracker.horizontal_scaling,
-        font=font,
+        line=line,
+        size=size,
+        char_spacing=char_spacing,
+        word_spacing=word_spacing,
+        scaling=scaling,
+        font=tracker.font_name or "",
         byte_width=byte_width,
         clip_right=clip[0],
         clip_bottom=clip[1],
     )
-    along = math.hypot(linear[0], linear[1])
-    items = list(operands[0]) if op == "TJ" else [operands[-1]]
+    visible = size * scaling * math.hypot(a, b) / 1000.0
+    gone = 0.0  # text units shown so far
     fragment = -1
-    for item in items:
-        if not isinstance(item, pikepdf.String):
-            x, y = tracker.get_text_position()
-            tracker.apply_tj_displacement(float(item))
-            x1, y1 = tracker.get_text_position()
+    in_array = op == "TJ"
+    tokens = show.tokens
+    for item in inst.pieces:
+        if isinstance(item, float):
+            tx = -item / 1000.0 * size * scaling
             key = (index, fragment, -1)
-            show.tokens.append(Token(key, b"", float(item), x, y, 0.0, (x1 - x, y1 - y)))
+            here = (x + gone * a, y + gone * b)
+            tokens.append(Token(key, b"", item, *here, 0.0, (tx * a, tx * b)))
+            gone += tx
             continue
         fragment += 1
-        raw = bytes(item)
-        for at in range(0, len(raw) - byte_width + 1, byte_width):
-            code = int.from_bytes(raw[at : at + byte_width], "big")
-            width = width_cache.get_width(page, font, code) / 1000.0
-            x, y = tracker.get_text_position()
-            tracker.advance_by_glyph(width, code)
-            x1, y1 = tracker.get_text_position()
-            show.tokens.append(
+        for at in range(0, len(item) - byte_width + 1, byte_width):
+            glyph = item[at : at + byte_width]
+            code = int.from_bytes(glyph, "big")
+            width = widths.width_of(code)
+            tx = width / 1000.0 * size + char_spacing
+            if code == 0x20:
+                tx += word_spacing
+            tx *= scaling
+            tokens.append(
                 Token(
-                    key=(index, fragment if op == "TJ" else None, at),
-                    raw=raw[at : at + byte_width],
-                    number=0.0,
-                    x=x,
-                    y=y,
-                    width=width * show.size * show.scaling * along,
-                    advance=(x1 - x, y1 - y),
+                    (index, fragment if in_array else None, at),
+                    glyph,
+                    0.0,
+                    x + gone * a,
+                    y + gone * b,
+                    width * visible,
+                    (tx * a, tx * b),
                 )
             )
+            gone += tx
+    tracker.advance_by(gone)
+    inst.last_read = (state, show, gone)
     return show
+
+
+class _Fonts:
+    """Code length and widths of the page's fonts, looked up once each."""
+
+    def __init__(
+        self, page: pikepdf.Page, resolver_cache: FontResolverCache, width_cache: GlyphWidthCache
+    ) -> None:
+        self._page = page
+        self._resolver_cache = resolver_cache
+        self._width_cache = width_cache
+        self._known: dict[str | None, tuple[int, GlyphWidths] | None] = {None: None}
+
+    def get(self, name: str | None) -> tuple[int, GlyphWidths] | None:
+        """``None`` for a font that cannot be read."""
+        if name is not None and name not in self._known:
+            try:
+                resolver = self._resolver_cache.get_resolver(self._page, name)
+                table = self._width_cache.table(self._page, name)
+                self._known[name] = (resolver.byte_width, table)
+            except (KeyError, TypeError, ValueError):
+                self._known[name] = None
+        return self._known[name]
 
 
 # ── Writing the page back ─────────────────────────────────────────────
@@ -488,7 +570,7 @@ def _with_drops(show: Show, change: Change) -> Iterator[tuple[Token, bool]]:
 
 def _shift_move(inst: Any, op: str, by: Vec, linear: Linear, user: Linear) -> list[Any]:
     """The positioning instruction ``inst``, moved by ``by`` on the page."""
-    operands = _operands(inst)
+    operands = list(_operands(inst))
     if op == "Tm":
         x, y = _solve(user, by)
         operands[4] = _number(float(operands[4]) + x)
@@ -644,7 +726,7 @@ def without_glyphs(text: PageText, index: int, keys: set[Key]) -> Any:
     What followed the glyphs in the same operator closes up.
     """
     inst = text.ops[index]
-    operands = _operands(inst)
+    operands = list(_operands(inst))
     array = _Array()
     kept = b""
     for token, dropped in _with_drops(text.shows[index], Change(drop=keys)):
@@ -795,7 +877,7 @@ class Row:
         return max(t.x + t.width for t, _ in self.cells)
 
 
-def rows_of(text: PageText, em: float) -> list[Row]:
+def _rows_of(text: PageText, em: float) -> list[Row]:
     """All upright text of the page as lines, top to bottom.
 
     Raised and lowered letters belong to the fuller line they stand next to.
