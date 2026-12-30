@@ -29,11 +29,10 @@ from pdf_edit_engine.models import (
     Edit,
     EditResult,
     FidelityReport,
-    TextCharacter,
     TextMatch,
 )
 from pdf_edit_engine.pagetext import Bundle, expand, text_frame
-from pdf_edit_engine.placement import line_has_room, place_text
+from pdf_edit_engine.placement import delete_text, line_has_room, place_text
 from pdf_edit_engine.widths import GlyphWidthCache
 
 logger = logging.getLogger(__name__)
@@ -483,26 +482,6 @@ def _assert_match_addressable(
         )
 
 
-def _nth_string_index(tj_items: list[object], frag_idx: int) -> int:
-    """Map sequential fragment index to actual TJ array position.
-
-    Args:
-        tj_items: Items from the TJ array operand.
-        frag_idx: Sequential count of string elements (0, 1, 2...).
-
-    Returns:
-        The actual array index of the frag_idx-th string element.
-    """
-    count = 0
-    for i, item in enumerate(tj_items):
-        if isinstance(item, pikepdf.String):
-            if count == frag_idx:
-                return i
-            count += 1
-    msg = f"Fragment index {frag_idx} not found in TJ array with {count} strings"
-    raise OperatorError(msg)
-
-
 def _kerning_decision(factor: float) -> tuple[float | None, Degradation | None]:
     """Map a kerning ``factor`` to a Tz-emit decision and an optional Degradation.
 
@@ -613,282 +592,6 @@ def _inline_image_in_span(ops: _Ops, operator_refs: list[int]) -> bool:
         if _op_str(ops[i]) in _INLINE_IMAGE_OPS:
             return True
     return False
-
-
-def _operand_bytes_after_deletion(
-    ops: _Ops, op_idx: int, op_chars: list[TextCharacter], byte_width: int
-) -> bytes:
-    """Return the concatenated string bytes the op's operand would carry post-delete.
-
-    B.11 / INV-B-10 helper for the residue predicate. Reads the CURRENT
-    operand of ``ops[op_idx]`` (already emptied when the caller mutated it,
-    or the original in a dry_run) and returns the concatenation of all its
-    string fragments. Used only to compare against the matched CID byte run.
-
-    Args:
-        ops: Parsed content-stream instruction list.
-        op_idx: Operator index to read.
-        op_chars: Match characters in this operator (unused for the read but
-            kept for signature symmetry with the residue scan).
-        byte_width: Resolver byte width (unused here; kept for symmetry).
-
-    Returns:
-        The concatenated string-operand bytes currently held by the op.
-    """
-    inst = ops[op_idx]
-    operands = inst.operands if hasattr(inst, "operands") else inst[0]
-    if not operands:
-        return b""
-    first: Any = operands[-1]  # the string shown; " has its spacing in front
-    out = bytearray()
-    if _op_str(inst) == "TJ":
-        for item in list(first):
-            if isinstance(item, pikepdf.String):
-                out += bytes(item)
-    elif isinstance(first, pikepdf.String):
-        out += bytes(first)
-    return bytes(out)
-
-
-def _matched_cid_run(
-    ops: _Ops, op_idx: int, op_chars: list[TextCharacter], byte_width: int
-) -> bytes:
-    """Extract the contiguous matched CID byte run from an operator's ORIGINAL operand.
-
-    B.11 / INV-B-10. Captured before the deletion empties the operand so the
-    residue predicate has the exact byte sub-sequence that must disappear.
-    For a ``Tj``/``'`` the operand is one string; for a ``TJ`` the matched
-    chars span string fragments — the run is the concatenation of the matched
-    bytes within each touched fragment. The width per glyph is the resolver's
-    ``byte_width`` (2 for Identity-H, 1 for simple fonts).
-
-    Args:
-        ops: Parsed content-stream instruction list (pre-emptying).
-        op_idx: Operator index of the show-text op.
-        op_chars: Match characters in this operator.
-        byte_width: Resolver byte width.
-
-    Returns:
-        The contiguous matched CID byte run, or ``b""`` when not extractable.
-    """
-    inst = ops[op_idx]
-    operands = inst.operands if hasattr(inst, "operands") else inst[0]
-    if not operands:
-        return b""
-    first: Any = operands[-1]  # the string shown; " has its spacing in front
-    bw = byte_width if byte_width > 0 else 1
-    run = bytearray()
-    if _op_str(inst) == "TJ":
-        tj_items: list[Any] = list(first)
-        chars_by_frag: dict[int, list[TextCharacter]] = defaultdict(list)
-        for ch in op_chars:
-            if ch.tj_fragment_index is not None:
-                chars_by_frag[ch.tj_fragment_index].append(ch)
-        for frag_idx in sorted(chars_by_frag):
-            try:
-                arr_idx = _nth_string_index(tj_items, frag_idx)
-            except OperatorError:
-                continue
-            raw = bytes(tj_items[arr_idx])
-            frag_chars = chars_by_frag[frag_idx]
-            lo = min(ch.byte_position for ch in frag_chars)
-            hi = max(ch.byte_position for ch in frag_chars) + bw
-            run += raw[lo : min(hi, len(raw))]
-    elif isinstance(first, pikepdf.String):
-        raw = bytes(first)
-        lo = min(ch.byte_position for ch in op_chars)
-        hi = max(ch.byte_position for ch in op_chars) + bw
-        run += raw[lo : min(hi, len(raw))]
-    return bytes(run)
-
-
-def _deletion_residue_proven(
-    ops: _Ops,
-    chars_by_op: dict[int, list[TextCharacter]],
-    matched_cid_bytes: dict[int, bytes],
-    original_operand_bytes: dict[int, bytes],
-) -> bool:
-    """Prove whether a keep-slot deletion left the deleted occurrence behind.
-
-    B.11 / INV-B-10, over-fire root-fix. Position/count-accurate predicate:
-    for every operator that held matched chars, count how many times the exact
-    contiguous matched CID byte run occurs in the operand BEFORE emptying vs
-    AFTER. A correct deletion of THIS occurrence must drop that count by at
-    least one (the byte slot the deletion emptied no longer carries the run).
-    Residue is proven only when the count did NOT decrease — i.e. the matched
-    run is still present at the SAME multiplicity, so the specific deleted
-    occurrence was not actually cleared.
-
-    This replaces the prior GLOBAL ``run in current`` substring search, which
-    mis-fired when a byte-IDENTICAL run sat at an UNRELATED, untouched position
-    in the same operand: the deletion correctly emptied its own slot, but the
-    surviving identical repeat made ``run in current`` True, falsely flipping
-    ``success=False`` and (because the surgeon gates the save on success)
-    writing NO output for a CORRECT delete — silent data loss. Counting
-    occurrences before/after makes a correct single-occurrence delete among
-    identical repeats report no residue (count drops by exactly one → output
-    written), while a genuinely un-cleared run (count unchanged) is still
-    caught. As a bonus this surfaces an honest ``success=False`` for a
-    multi-match-same-operator deletion that left survivors instead of
-    silently corrupting (see the deferred follow-up note below).
-
-    The check is a pure function of the captured-before and current operand
-    bytes, so it yields the same verdict in dry_run (where the modify loop
-    mutated the in-memory ops identically and only the save is gated) and in
-    the live path → dry_run parity.
-
-    NOTE (the multi-match-SAME-operator REPLACE corruption, NOT a deletion bug):
-    this predicate does not repair the pre-existing stale-byte-position
-    corruption on the reverse-order multi-match REPLACE path (it predates B.11
-    and reproduces identically for a non-empty replacement, so it is general,
-    not deletion-specific). The count-delta here surfaces the DELETION variant
-    honestly (success=False). As of INV-B-12 (v0.2.0) the engine now REFUSES the
-    colliding same-operator + byte-shifting matches up front in ``replace_all`` /
-    ``batch_replace`` (typed ``multi_match_same_operator_unsupported``
-    Degradation, ``success=False``) rather than silently corrupting — see
-    ``_colliding_shifting_matches``. The full reverse-order
-    offset-rederivation rewrite (re-deriving each match's offsets against the
-    mutated operand) remains the 0.3.0 stretch.
-
-    Args:
-        ops: Parsed content-stream instruction list (post-emptying state).
-        chars_by_op: Match characters grouped by operator index.
-        matched_cid_bytes: Per-operator contiguous CID byte run that was
-            matched, captured from the ORIGINAL operand before emptying.
-        original_operand_bytes: Per-operator full concatenated operand bytes
-            captured from the ORIGINAL operand before emptying.
-
-    Returns:
-        True iff any deleted operator's matched-run occurrence count did not
-        decrease (the specific deleted occurrence still renders).
-    """
-    for op_idx, op_chars in chars_by_op.items():
-        run = matched_cid_bytes.get(op_idx, b"")
-        if not run:
-            continue
-        before = original_operand_bytes.get(op_idx, b"")
-        current = _operand_bytes_after_deletion(ops, op_idx, op_chars, len(run))
-        before_count = before.count(run)
-        after_count = current.count(run)
-        # A correct deletion of this occurrence drops the count by >= 1. Residue
-        # only when the count is unchanged (the deleted occurrence survived).
-        if after_count >= before_count:
-            return True
-    return False
-
-
-def _rebuild_tj_array(
-    tj_items: list[object],
-    match_chars: list[TextCharacter],
-    replacement_items: list[object],
-    byte_width: int = 0,
-) -> pikepdf.Array:
-    """Rebuild a TJ array replacing the matched span with new items.
-
-    Fragments before the match are preserved. The matched span is replaced
-    by the provided items (strings + optional kerning values). Fragments
-    after the match are preserved.
-
-    Args:
-        tj_items: Original TJ array items.
-        match_chars: Characters from the match that fall in this operator.
-        replacement_items: Pre-built TJ items (pikepdf.String and/or numeric
-            kerning values) to insert in place of the matched span.
-        byte_width: B.11 / INV-B-10 — the resolver's KNOWN per-glyph byte
-            width (2 for Identity-H, 1 for simple fonts). When > 0, the
-            last-fragment suffix boundary is computed as
-            ``max(byte_position) + byte_width`` so it lands EXACTLY on a CID
-            boundary. The pre-B.11 default (0) falls back to the per-fragment
-            ``_infer_byte_width`` heuristic, which mis-inferred the boundary
-            on a SHARED TJ fragment carrying a matched glyph + an unmatched
-            in-operator neighbour (the "Software" delete eating "Developer"'s
-            leading "D" — the fragment was ``<011e 0003 0018>`` and a
-            single matched char at byte 0 made ``_infer_byte_width`` return
-            ``len(raw)//1 == 6``, swallowing the trailing space + neighbour).
-            Threading the exact width is the root fix; the simple-font path
-            keeps the heuristic byte-for-byte by leaving ``byte_width`` 0.
-
-    Returns:
-        New pikepdf.Array for the TJ operand.
-    """
-    frag_indices = {ch.tj_fragment_index for ch in match_chars if ch.tj_fragment_index is not None}
-    if not frag_indices:
-        return pikepdf.Array(tj_items)
-
-    min_frag = min(frag_indices)
-    max_frag = max(frag_indices)
-
-    # Find actual array positions for the fragment range
-    min_arr_idx = _nth_string_index(tj_items, min_frag)
-    max_arr_idx = _nth_string_index(tj_items, max_frag)
-
-    # Compute partial prefix/suffix for boundary fragments
-    chars_by_frag: dict[int, list[TextCharacter]] = defaultdict(list)
-    for ch in match_chars:
-        if ch.tj_fragment_index is not None:
-            chars_by_frag[ch.tj_fragment_index].append(ch)
-
-    # Prefix: bytes in the first fragment before the match
-    first_frag_raw = bytes(tj_items[min_arr_idx])  # type: ignore[call-overload]
-    first_match_start = min(ch.byte_position for ch in chars_by_frag[min_frag])
-    prefix_bytes = first_frag_raw[:first_match_start] if first_match_start > 0 else b""
-
-    # Suffix: bytes in the last fragment after the match
-    last_frag_raw = bytes(tj_items[max_arr_idx])  # type: ignore[call-overload]
-    last_chars = chars_by_frag[max_frag]
-    # Determine byte_width from character data. B.11 / INV-B-10: prefer the
-    # resolver's KNOWN byte_width (threaded by the caller) so the suffix
-    # boundary lands exactly on a CID boundary; only fall back to the
-    # per-fragment heuristic when the caller did not supply it (the
-    # simple-font path keeps its pre-B.11 behaviour byte-for-byte).
-    if len(last_frag_raw) > 0 and last_chars:
-        effective_bw = (
-            byte_width if byte_width > 0 else _infer_byte_width(last_frag_raw, last_chars)
-        )
-        max_byte_end = max(ch.byte_position for ch in last_chars) + effective_bw
-    else:
-        max_byte_end = len(last_frag_raw)
-    suffix_bytes = last_frag_raw[max_byte_end:] if max_byte_end < len(last_frag_raw) else b""
-
-    # Build new array
-    new_items: list[object] = []
-
-    # Elements before the match span
-    for item in tj_items[:min_arr_idx]:
-        new_items.append(item)
-
-    # Add prefix if present
-    if prefix_bytes:
-        new_items.append(pikepdf.String(prefix_bytes))
-
-    # Add the replacement items (strings + optional kerning values)
-    for item in replacement_items:
-        new_items.append(item)
-
-    # Add suffix if present
-    if suffix_bytes:
-        new_items.append(pikepdf.String(suffix_bytes))
-
-    # Elements after the match span
-    for item in tj_items[max_arr_idx + 1 :]:
-        new_items.append(item)
-
-    return pikepdf.Array(new_items)
-
-
-def _infer_byte_width(raw: bytes, chars: list[TextCharacter]) -> int:
-    """Infer byte width from character positions in a fragment."""
-    if len(chars) < 2:
-        # Single char — check if fragment is 2 bytes (CID) or 1 byte
-        if len(raw) >= 2 and chars[0].byte_position == 0:
-            # Could be 1 or 2 bytes. Use the fragment length / char count heuristic.
-            return len(raw) // max(len(chars), 1)
-        return 1
-    # Use distance between consecutive byte_positions
-    positions = sorted(ch.byte_position for ch in chars)
-    if len(positions) >= 2:
-        return positions[1] - positions[0]
-    return 1
 
 
 def _calculate_new_width(
@@ -1143,39 +846,9 @@ def _apply_single_replacement(
             msg = f"Operator index {ref} out of bounds (content stream has {len(ops)} operators)"
             raise OperatorError(msg)
 
-    byte_width = resolver.byte_width
-
-    # Group match characters by operator_index
-    chars_by_op: dict[int, list[TextCharacter]] = defaultdict(list)
-    for ch in match.characters:
-        chars_by_op[ch.operator_index].append(ch)
-
-    # B.11 / INV-B-10: a full deletion is new_text == "". Capture the exact
-    # contiguous matched CID byte run per operator FROM THE ORIGINAL operand
-    # (before the modify loop empties it) so the post-emptying residue
-    # predicate can prove whether the run survived. Pure read; runs in both
-    # dry_run and live paths (the modify loop mutates the in-memory ops
-    # identically in both — only the save is gated), so the residue verdict
-    # has dry_run parity. Also detect an inline image in/adjacent to the span
-    # (advisory; A1.4 stable slot).
+    # B.11: a full deletion is new_text == "". An inline image in or next to the
+    # span is worth an advisory (A1.4 stable slot).
     is_deletion = new_text == ""
-    matched_cid_bytes: dict[int, bytes] = {}
-    # B.11 over-fire root-fix: capture the per-op ORIGINAL operand bytes (the
-    # full concatenated string content BEFORE emptying) alongside the matched
-    # run, so the residue predicate can compare the occurrence COUNT of the
-    # matched run before vs after emptying — a position/count-accurate check —
-    # instead of a GLOBAL substring search that mis-fires on an IDENTICAL but
-    # untouched repeat elsewhere in the same operand. Empty in the non-deletion
-    # path (no residue surfacing then).
-    original_operand_bytes: dict[int, bytes] = {}
-    if is_deletion:
-        for op_idx, op_chars in chars_by_op.items():
-            run = _matched_cid_run(ops, op_idx, op_chars, byte_width)
-            if run:
-                matched_cid_bytes[op_idx] = run
-                original_operand_bytes[op_idx] = _operand_bytes_after_deletion(
-                    ops, op_idx, op_chars, len(run)
-                )
     inline_image_present = is_deletion and _inline_image_in_span(ops, match.operator_refs)
 
     # B.9 (INV-B-9): collect every source substring that encode() collapsed
@@ -1185,12 +858,12 @@ def _apply_single_replacement(
     kerning_degradations: list[Degradation] = []
     positioning_degradations: list[Degradation] = []
     rewrapped = False
+    deleted = True
     if is_deletion:
         # B.11 / INV-B-10: a FULL DELETION leaves the trailing text at its
         # ABSOLUTE position (no gap-collapse / no reclaim); only text that
         # follows the cursor inside the same operator closes up.
-        for op_idx in sorted(chars_by_op):
-            _delete_from_operator(ops, op_idx, chars_by_op[op_idx], byte_width)
+        deleted = delete_text(ops, page, match.characters, resolver, width_cache, resolver_cache)
         new_right = match.bounding_box[0]
         old_width = sum(ch.width for ch in match.characters)
         frame = text_frame(ops, min(match.operator_refs))
@@ -1253,42 +926,23 @@ def _apply_single_replacement(
             )
         )
 
-    # B.11 / INV-B-10: deletion-cleanup surfacing. The keep-slot emptying loop
-    # already mutated the in-memory ops in BOTH dry_run and live paths (only
-    # the save is gated), so the residue predicate reads the post-emptying
-    # operands identically in both → dry_run parity. Provable residue (the
-    # count-accurate predicate: the matched run's occurrence count did NOT
-    # decrease) flips success=False with a deletion_residual_text (warning); an
-    # inline image in/adjacent to the span is an advisory inline_image_present
-    # (info) that does NOT fail the edit (A1.4 stable slot). Both kinds are NOT
-    # in FONT_AFFECTING_KINDS, so font_preserved stays True.
+    # B.11 / INV-B-10: ``delete_text`` reads the page again after the deletion,
+    # in a dry run as well. Anything but "exactly those characters are gone"
+    # fails the edit with deletion_residual_text; an inline image next to the
+    # span is advisory and does not (A1.4). Neither kind is in
+    # FONT_AFFECTING_KINDS, so font_preserved stays True.
     #
-    # INV-B-12 (v0.2.0): the multi-match-SAME-operator path (e.g.
-    # replace_all("cat dog cat bird cat fish", "cat", "")) corrupts via STALE
-    # byte-positions — replace_all routes each match through an independent
-    # _apply_single_replacement on the SHARED, already-mutated operand; a match's
-    # byte_position was recorded against the ORIGINAL operand, so after the first
-    # byte-SHIFTING splice every later same-operator match reads the WRONG slice.
-    # The non-deletion replacement (.., "X") corrupts IDENTICALLY, confirming a
-    # general reverse-order multi-match REPLACE bug (NOT deletion-specific, NOT
-    # introduced by B.11). The count-delta below cannot surface it: the stale
-    # offset corrupts the matched-run CAPTURE itself, so each per-call check
-    # honestly sees its (wrong) run drop by one. As of INV-B-12 the engine
-    # REFUSES these colliding same-operator + byte-shifting matches up front in
-    # replace_all / batch_replace (see _colliding_shifting_matches; typed
-    # multi_match_same_operator_unsupported Degradation, success=False) so the
-    # corrupt path is never reached. The full reverse-order offset-rederivation
-    # rewrite (re-deriving each match's offsets against the mutated operand)
-    # remains the 0.3.0 stretch.
+    # INV-B-12: several matches in one show operator are refused up front when
+    # the edit changes their length (see _colliding_shifting_matches).
     deletion_degradations: list[Degradation] = []
     success = True
     if is_deletion:
-        if _deletion_residue_proven(ops, chars_by_op, matched_cid_bytes, original_operand_bytes):
+        if not deleted:
             success = False
             deletion_degradations.append(
                 Degradation(
                     kind="deletion_residual_text",
-                    detail=f"residual deleted text remains in op(s) {sorted(matched_cid_bytes)}",
+                    detail=f"residual deleted text remains in op(s) {sorted(_splice_ops(match))}",
                     severity="warning",
                 )
             )
@@ -1325,32 +979,6 @@ def _apply_single_replacement(
             ],
         ),
     ), resolver
-
-
-def _delete_from_operator(
-    ops: _Ops, op_idx: int, op_chars: list[TextCharacter], byte_width: int
-) -> None:
-    """Take the matched characters out of a show operator, keeping the operator.
-
-    The slot stays, with an emptied operand if need be: removing it would shift
-    the indices of matches still to come (INV-B-10, INV-B-11).
-    """
-    inst = ops[op_idx]
-    operands = list(inst.operands if hasattr(inst, "operands") else inst[0])
-    operator = inst.operator if hasattr(inst, "operator") else inst[1]
-    if _op_str(inst) == "TJ":
-        # B.11 / INV-B-10: thread the EXACT Identity-H byte width (2) so the
-        # shared-fragment suffix boundary is CID-exact; the simple-font path
-        # (byte_width == 1) passes 0 to keep the _infer_byte_width heuristic.
-        rebuild_bw = byte_width if byte_width == 2 else 0
-        operands[0] = _rebuild_tj_array(list(operands[0]), op_chars, [], rebuild_bw)
-    else:
-        # Tj, ' and " all end in the string they show.
-        raw = bytes(operands[-1])
-        start = min(ch.byte_position for ch in op_chars)
-        stop = max(ch.byte_position for ch in op_chars) + byte_width
-        operands[-1] = pikepdf.String(raw[:start] + raw[stop:])
-    ops[op_idx] = (operands, operator)
 
 
 # ── Public API ──────────────────────────────────────────────────────────

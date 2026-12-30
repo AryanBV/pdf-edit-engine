@@ -877,3 +877,52 @@ def test_reportlab_text_that_fits_stays_on_its_line(letter: Path, out: Path) -> 
     assert (left + right) / 2 == pytest.approx(210, abs=TOLERANCE)
     edit(letter, out, "18,000", "118,000")
     assert span(line_of(out, "118,000"), "118,000")[1] == pytest.approx(370, abs=TOLERANCE)
+
+
+# ── Deleting ──────────────────────────────────────────────────────────
+
+
+def test_a_deletion_after_an_edit_rewrote_the_same_instruction(tmp_path: Path, out: Path) -> None:
+    """The line is full, so the first edit sets all of it tighter, the words in front
+    included. What is then deleted there has to be gone, not only reported so."""
+
+    def stream(font: EmbeddedFont) -> str:
+        front, rest = "Secret name here ", "and the sum is 30 rupees for us."
+        return (
+            "q 0.5 0 0 0.5 0 0 cm "
+            f"BT /F1 24 Tf 1 0 0 1 80 200 Tm {show(font, front)} "
+            f"{2 * font.advance(front, 12):.4f} 0 Td {show(font, rest)} ET "
+            f"BT /F1 24 Tf 1 0 0 1 80 168 Tm {show(font, 'Total')} ET Q"
+        )
+
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, stream, size=(365, 200))
+    edits = [Edit("30 rupees", "thirty rupees"), Edit("Secret ", "")]
+    results = batch_replace(str(source), edits, str(out))
+    assert [r.success for r in results] == [True, True]
+    assert widths(line_of(out, "rupees")) != widths(line_of(source, "rupees"))  # tighter
+    shown = text(glyphs(out))
+    assert "Secret" not in shown
+    assert "name here and the sum is thirty rupees for us." in shown
+    assert b"Secret" not in out.read_bytes()
+
+
+def test_a_deletion_that_did_not_happen_is_not_a_success(
+    out: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pdf_edit_engine import placement
+
+    monkeypatch.setattr(placement, "without_glyphs", lambda text, i, keys: text.ops[i])
+    match = find(str(CHROME), "30 days")[0]
+    result = replace(str(CHROME), match, "", str(out))
+    assert not result.success
+    assert [d.kind for d in result.fidelity_report.degradations] == ["deletion_residual_text"]
+    assert not out.exists()
+
+
+def test_a_lone_centred_line_grows_on_both_sides(tmp_path: Path, out: Path) -> None:
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, _placed([("Anna Jacob", 200.0, 100.0, "center")]))  # type: ignore[arg-type]
+    assert edit(source, out, "Anna Jacob", "Alexandra Jacob") == []
+    left, right = span(line_of(out, "Alexandra"), "Alexandra Jacob")
+    assert (left + right) / 2 == pytest.approx(200, abs=TOLERANCE)
