@@ -3,7 +3,7 @@
 ## Text editing
 
 - Cross-paragraph reflow is not supported — text reflows within a single paragraph only
-- On pages that are neither scaled nor shifted (reportlab), a line that is full goes through `reflow_paragraph`: bold words within regular text lose their formatting there,. On all other pages, files printed by Chrome included, the glyphs themselves move and keep their formatting
+- On pages that are neither scaled nor shifted (reportlab), a line that is full goes through `reflow_paragraph`: bold words within regular text lose their formatting there. On all other pages, files printed by Chrome included, the glyphs themselves move and keep their formatting
 - `replace_block` and `insert_text_block` refuse pages that are scaled, flipped or shifted, files printed by Chrome included (`rotated_text_unsupported`, no output written); use `replace` there. `delete_block` works on them but leaves the gap open (`positioning_adjustment_skipped`)
 - Lines get no shorter: when the new text is shorter, the words of the next line are not pulled up
 - When a paragraph is full to its last line and other text stands right below it, the edited line is set tighter instead (`kerning_compressed`)
