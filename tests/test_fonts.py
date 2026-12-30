@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import pikepdf
 import pytest
@@ -890,3 +891,63 @@ class TestFontFile2CacheEviction:
 # (test_simple_tier_15_success_via_synthetic_fixture) and probe 5
 # (test_double_extension_no_byte_collision), which exercise the full
 # extension path end-to-end against the real /FontFile2 binary.
+
+
+class TestInjectedGlyphHasItsShape:
+    """A glyph added to an embedded font shows, whatever the font calls its parts.
+
+    Subsetters that keep glyph numbers (Chrome's does) leave dropped glyphs in
+    the font by name, with no outline. Calibri builds "6", "8" and "%" from
+    unnamed parts, so an "8" added to such a subset pointed at an emptied part:
+    the edit succeeded and the digit was invisible.
+    """
+
+    @staticmethod
+    def _subset(keep: str, *, wrong_shape: bool = False) -> Any:
+        import io
+
+        import reportlab
+        from fontTools.subset import Options, Subsetter
+        from fontTools.ttLib import TTFont
+
+        path = Path(reportlab.__file__).parent / "fonts" / "Vera.ttf"
+        options = Options()
+        options.retain_gids = True
+        options.glyph_names = True
+        options.notdef_outline = True
+        font = TTFont(path)
+        subsetter = Subsetter(options)
+        subsetter.populate(text=keep)
+        subsetter.subset(font)
+        if wrong_shape:  # the same name for another glyph, as in a look-alike font
+            font["glyf"]["acute"] = font["glyf"]["a"]
+        buffer = io.BytesIO()
+        font.save(buffer)
+        return TTFont(io.BytesIO(buffer.getvalue())), TTFont(path)
+
+    @pytest.mark.parametrize("wrong_shape", [False, True])
+    def test_parts_are_brought_along(self, wrong_shape: bool) -> None:
+        from fontTools.pens.recordingPen import DecomposingRecordingPen
+
+        from pdf_edit_engine.fonts import _inject_glyph_in_place
+
+        # The euro stands behind the accents, so their numbers stay in the font.
+        embedded, system = self._subset("abce€", wrong_shape=wrong_shape)
+        assert system["glyf"]["eacute"].isComposite()
+        assert "acute" in embedded.getGlyphOrder()
+        untouched = {n: embedded["glyf"][n].numberOfContours for n in ("a", "b", "c", "e")}
+
+        gid = _inject_glyph_in_place(embedded, system, "é")
+
+        def outline(font: Any, name: str) -> list[Any]:
+            glyphs = font.getGlyphSet()
+            pen = DecomposingRecordingPen(glyphs)
+            glyphs[name].draw(pen)
+            return pen.value
+
+        name = embedded.getGlyphOrder()[gid]
+        assert outline(embedded, name) == outline(system, "eacute")
+        assert embedded["cmap"].getBestCmap()[ord("é")] == name
+        assert embedded["hmtx"][name] == system["hmtx"]["eacute"]
+        after = {n: embedded["glyf"][n].numberOfContours for n in untouched}
+        assert after == untouched
