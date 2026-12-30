@@ -57,6 +57,7 @@ from __future__ import annotations
 import io
 from typing import TYPE_CHECKING
 
+import pikepdf
 import pytest
 
 if TYPE_CHECKING:
@@ -740,6 +741,29 @@ def test_inv_c_11_public_replace_e2e_cff_success(
     assert "C" in pdf_edit_engine.get_text(str(out)), (
         "INV-C-11 violation: the injected 'C' is not visible in the output text"
     )
+
+
+def test_inv_c_11_font_with_a_ligature_is_extended_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``/ToUnicode`` value of two letters, a joined "fi", raised a bare ``TypeError``."""
+    src, out = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    src.write_bytes(build_cff_cid_missing_glyph_pdf())
+    with pikepdf.open(src, allow_overwriting_input=True) as pdf:
+        [font] = pdf.pages[0]["/Resources"]["/Font"].values()
+        joined = b"1 beginbfchar\n<00F0> <00660069>\nendbfchar\nendcmap"
+        font["/ToUnicode"] = pdf.make_stream(
+            font["/ToUnicode"].read_bytes().replace(b"endcmap", joined)
+        )
+        pdf.save(src)
+    _install_cff_donor(
+        monkeypatch, _write_donor(tmp_path, "donor.otf", build_cff_donor_bytes(("C",)))
+    )
+    result = pdf_edit_engine.replace(
+        str(src), pdf_edit_engine.find(str(src), "AB")[0], "ABC", str(out)
+    )
+    assert result.success, result.fidelity_report.degradations
+    assert "ABC" in pdf_edit_engine.get_text(str(out))
 
 
 # ── (f) RED: save→reopen survival ────────────────────────────────────────
