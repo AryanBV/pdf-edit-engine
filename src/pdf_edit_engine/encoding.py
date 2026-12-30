@@ -286,7 +286,7 @@ class FontResolver:
             # branch above by construction.
             self._reconcile_partial_tounicode(font_dict)
 
-        self._unicode_to_cid, self._ligature_to_cid = _build_reverse_map(self._cid_to_unicode)
+        self._unicode_to_cid, self._ligature_to_cid = _build_reverse_map(self._writable(font_dict))
 
         # Track max ligature length for greedy encode. Now purely informational
         # for the CID path (the ligature map is consulted directly), but kept
@@ -295,6 +295,22 @@ class FontResolver:
         for uval in self._cid_to_unicode.values():
             if len(uval) > self._max_ligature_len:
                 self._max_ligature_len = len(uval)
+
+    def _writable(self, font_dict: pikepdf.Dictionary) -> dict[int, str]:
+        """The codes new text may use: all but 0 where 0 is the missing glyph.
+
+        Word's ``/ToUnicode`` calls code 0 a space, next to the real one. It is
+        read as one, but written it shows the box for a missing glyph.
+        """
+        zero = self._cid_to_unicode.get(0)
+        others = {cid: value for cid, value in self._cid_to_unicode.items() if cid}
+        if zero is None or zero in others.values():
+            return others
+        from pdf_edit_engine.fonts import code_zero_is_blank
+
+        return (
+            others if zero.isspace() and not code_zero_is_blank(font_dict) else {0: zero, **others}
+        )
 
     def _recover_cid_to_unicode(self, font_dict: pikepdf.Dictionary) -> dict[int, str]:
         """Recover a CID→Unicode map for a ToUnicode-absent Identity-H font.

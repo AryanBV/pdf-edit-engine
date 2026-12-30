@@ -26,7 +26,7 @@ from pdf_edit_engine.models import Degradation, FontInfo
 from pdf_edit_engine.system_fonts import _strip_subset_prefix
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Container, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -953,6 +953,84 @@ def _append_w_entries(
     cid_font["/W"] = pikepdf.Array(existing)
 
 
+def _glyph_table(cid_font: pikepdf.Object) -> bytes | None:
+    """The ``/CIDToGIDMap`` table, or ``None`` where the code is the glyph number."""
+    table = cid_font.get("/CIDToGIDMap")
+    if table is None or isinstance(table, pikepdf.Name):
+        return None
+    return read_stream_bounded(table, max_decoded=MAX_TOUNICODE_BYTES, label="CIDToGIDMap")
+
+
+def _enter_glyphs(
+    pdf: pikepdf.Pdf,
+    font_dict: pikepdf.Object,
+    cid_font: pikepdf.Object,
+    glyphs: dict[str, tuple[int, float]],
+) -> None:
+    """Give new characters a code: ``/ToUnicode``, ``/W`` and ``/CIDToGIDMap``.
+
+    Without a ``/CIDToGIDMap`` table the code is the glyph number, and the
+    caller has seen to it that the number is free. With one, any unused code
+    will do, and the glyph number itself is often taken: Word numbers its codes
+    1, 2, 3 ..., so glyph 5, a quotation mark, met code 5, a space.
+
+    Args:
+        pdf: The open PDF.
+        font_dict: The Type0 font.
+        cid_font: Its descendant.
+        glyphs: Glyph number and width by character.
+
+    Raises:
+        FontNotFoundError: If the font has no code left.
+    """
+    table = _glyph_table(cid_font)
+    if table is None:
+        codes = {ch: gid for ch, (gid, _) in glyphs.items()}
+    else:
+        from pdf_edit_engine.widths import parse_cid_widths
+
+        used = {n for n in range(len(table) // 2) if table[2 * n] or table[2 * n + 1]}
+        used |= _parse_existing_tounicode(font_dict).keys()
+        measured = parse_cid_widths(pikepdf.Dictionary(cid_font)).keys()  # type: ignore[arg-type]
+        free = [n for n in range(1, 0x10000) if n not in used and n not in measured]
+        if len(free) < len(glyphs):
+            raise FontNotFoundError("the font has no unused character code left")
+        codes = dict(zip(glyphs, free, strict=False))
+    _append_to_unicode_cmap(font_dict, {codes[ch]: ch for ch in glyphs}, pdf)
+    _append_w_entries(cid_font, {codes[ch]: width for ch, (_, width) in glyphs.items()})
+    _update_cid_to_gid_map(cid_font, {codes[ch]: gid for ch, (gid, _) in glyphs.items()}, pdf)
+
+
+def code_zero_is_blank(font_dict: pikepdf.Object) -> bool:
+    """True when code 0 of a Type0 font shows nothing, so that it can stand for a space.
+
+    Code 0 is the missing glyph. Most fonts draw a box there, a few leave it
+    empty. In doubt it is a box.
+    """
+    try:
+        cid_font = font_dict["/DescendantFonts"][0]
+        table = _glyph_table(cid_font)
+        gid = int.from_bytes(table[:2], "big") if table else 0
+        font_bytes, _ = _extract_font_bytes(cid_font["/FontDescriptor"])
+        font = TTFont(io.BytesIO(font_bytes))
+        try:
+            glyph = font["glyf"][font.getGlyphOrder()[gid]]
+            return bool(glyph.numberOfContours == 0)
+        finally:
+            font.close()
+    except (TTLibError, AssertionError, struct.error, OSError, ValueError, LookupError, TypeError):
+        logger.debug("code_zero_is_blank: font cannot be read", exc_info=True)
+        return False
+
+
+def _is_drawn(font: TTFont, glyph_name: str, ch: str) -> bool:
+    """False for a glyph a subset kept by name only, without its outline."""
+    if "glyf" not in font or ch.isspace() or not ch.isprintable():
+        return True
+    glyf = font["glyf"]
+    return glyph_name in glyf.glyphs and bool(glyf[glyph_name].numberOfContours != 0)
+
+
 def _update_cid_to_gid_map(
     cid_font: pikepdf.Object,
     new_mappings: dict[int, int],
@@ -970,14 +1048,12 @@ def _update_cid_to_gid_map(
     """
     if not new_mappings:
         return
-    cidtogidmap = cid_font.get("/CIDToGIDMap")
-    if cidtogidmap is None or isinstance(cidtogidmap, pikepdf.Name):
+    table = _glyph_table(cid_font)
+    if table is None:
         return  # /Identity or absent — implicit identity mapping
 
     # Explicit stream — update the binary CID→GID table
-    data = bytearray(
-        read_stream_bounded(cidtogidmap, max_decoded=MAX_TOUNICODE_BYTES, label="CIDToGIDMap")
-    )
+    data = bytearray(table)
 
     for cid, gid in new_mappings.items():
         offset = cid * 2
@@ -1198,6 +1274,7 @@ def _inject_glyph_in_place(
     embedded: TTFont,
     system: TTFont,
     ch: str,
+    taken: Container[int] = (),
 ) -> int:
     """Append a system-font glyph into an embedded TTFont at a new GID.
 
@@ -1214,6 +1291,7 @@ def _inject_glyph_in_place(
         embedded: Destination TTFont (the embedded subset from /FontFile2).
         system: Source TTFont (full system font).
         ch: Single Unicode character to inject (e.g., "Z" or "é").
+        taken: Glyph numbers that stand for another character already.
 
     Returns:
         The new GID assigned to the injected glyph in ``embedded``.
@@ -1260,27 +1338,23 @@ def _inject_glyph_in_place(
         _append_glyph_to_font(embedded, system, comp_name, renamed)
 
     # Inject the top-level glyph, unless the font has it and only its cmap does not
-    if _same_shape(embedded, system, glyph_name):
-        new_gid = list(embedded.getGlyphOrder()).index(glyph_name)
+    same = _same_shape(embedded, system, glyph_name)
+    if same and embedded.getGlyphID(glyph_name) not in taken:
+        new_gid = int(embedded.getGlyphID(glyph_name))
     else:
         new_gid = _append_glyph_to_font(embedded, system, glyph_name, renamed)
         glyph_name = renamed[glyph_name]
 
-    # Update embedded cmap: Unicode -> glyph name (BMP Unicode table preferred)
-    updated = False
-    for table in embedded["cmap"].tables:
-        if table.platformID == 3 and table.platEncID == 1:
-            table.cmap[cp] = glyph_name
-            updated = True
-            break
-    if not updated:
-        for table in embedded["cmap"].tables:
-            if table.isUnicode():
-                table.cmap[cp] = glyph_name
-                updated = True
-                break
-
+    _enter_in_cmap(embedded, cp, glyph_name)
     return new_gid
+
+
+def _enter_in_cmap(embedded: TTFont, cp: int, glyph_name: str) -> None:
+    """Update the font's own table: Unicode -> glyph name (BMP Unicode table preferred)."""
+    tables = embedded["cmap"].tables
+    preferred = [t for t in tables if t.platformID == 3 and t.platEncID == 1]
+    for table in [*preferred, *(t for t in tables if t.isUnicode())][:1]:
+        table.cmap[cp] = glyph_name
 
 
 def _cff_charstring_is_composite(charstring: object) -> bool:
@@ -1823,7 +1897,8 @@ def extend_subset(
                 if ch in seen:
                     continue
                 seen.add(ch)
-                if ord(ch) in embedded_cmap:
+                name = embedded_cmap.get(ord(ch))
+                if name is not None and _is_drawn(embedded_font, name, ch):
                     tier1_chars.append(ch)
                 else:
                     tier15_chars.append(ch)
@@ -1837,6 +1912,7 @@ def extend_subset(
                     pdf,
                     font_dict,
                     cid_font,
+                    fd,
                     embedded_font,
                     embedded_cmap,
                     "".join(tier1_chars),
@@ -1865,25 +1941,35 @@ def _extend_tier1(
     pdf: pikepdf.Pdf,
     font_dict: pikepdf.Object,
     cid_font: pikepdf.Object,
+    fd: pikepdf.Object,
     embedded_font: TTFont,
     embedded_cmap: dict[int, str],
     additional_chars: str,
 ) -> str:
     """CMap-only extension — glyph exists in font, just add CMap + /W entries.
 
-    For Identity-H: CID == GID (non-negotiable).
+    One glyph can stand for two characters, a space and a no-break space say.
+    Where the code is the glyph number, the second character gets a copy of the
+    glyph: with the same code, every space on the page would turn into it.
     """
-    new_cmap_entries: dict[int, str] = {}
-    new_w_entries: dict[int, float] = {}
+    glyphs: dict[str, tuple[int, float]] = {}
+    characters = _parse_existing_tounicode(font_dict)
+    by_number = _glyph_table(cid_font) is None
+    copied = False
 
     for ch in additional_chars:
         cp = ord(ch)
         glyph_name = embedded_cmap[cp]
         gid = embedded_font.getGlyphID(glyph_name)
-        # Identity-H: CID must equal GID
-        cid = gid
-
-        new_cmap_entries[cid] = ch
+        if by_number and characters.get(gid, ch) != ch:
+            if "/FontFile2" not in fd:
+                raise FontNotFoundError(f"character {ch!r} shares its glyph with another")
+            _pad_glyph_order(embedded_font, max(characters) + 1)
+            renamed: dict[str, str] = {}
+            gid = _append_glyph_to_font(embedded_font, embedded_font, glyph_name, renamed)
+            _enter_in_cmap(embedded_font, cp, renamed[glyph_name])
+            copied = True
+        characters[gid] = ch
 
         # Get advance width from hmtx, normalized to PDF 1/1000-em scale
         if "hmtx" in embedded_font and glyph_name in embedded_font["hmtx"].metrics:
@@ -1892,11 +1978,13 @@ def _extend_tier1(
             width = raw_width * 1000.0 / units_per_em
         else:
             width = 600.0  # fallback (already in 1/1000-em scale)
-        new_w_entries[cid] = width
+        glyphs[ch] = (gid, width)
 
-    _append_to_unicode_cmap(font_dict, new_cmap_entries, pdf)
-    _append_w_entries(cid_font, new_w_entries)
-    _update_cid_to_gid_map(cid_font, {cid: cid for cid in new_cmap_entries}, pdf)
+    if copied:
+        buf = io.BytesIO()
+        embedded_font.save(buf)
+        fd["/FontFile2"] = pdf.make_stream(buf.getvalue())
+    _enter_glyphs(pdf, font_dict, cid_font, glyphs)
 
     logger.info(
         "Tier 1 (CMap-only) extension: added %d characters",
@@ -2033,8 +2121,7 @@ def _extend_tier2(
         system = TTFont(system_path)
         try:
             units_per_em = embedded["head"].unitsPerEm
-            new_cmap_entries: dict[int, str] = {}
-            new_w_entries: dict[int, float] = {}
+            glyphs: dict[str, tuple[int, float]] = {}
 
             # Compute a collision-free starting GID for new glyphs.
             # Under Identity-H, CID == GID, so the new GID must be above
@@ -2043,27 +2130,29 @@ def _extend_tier2(
             # fonts, references CIDs beyond the embedded font's glyph
             # count). Pad the glyph order with unique .notdef placeholders
             # up to that point so fontTools preserves the slot numbering.
-            existing_cmap_cids = _parse_existing_tounicode(font_dict).keys()
-            max_existing_cid = max(existing_cmap_cids, default=-1)
-            safe_start = max(len(embedded.getGlyphOrder()), max_existing_cid + 1)
-            _pad_glyph_order(embedded, safe_start)
+            # With a /CIDToGIDMap table the code is chosen apart from the GID.
+            taken: set[int] = set()
+            if _glyph_table(cid_font) is None:
+                taken = set(_parse_existing_tounicode(font_dict))
+                _pad_glyph_order(embedded, max(taken, default=-1) + 1)
 
             for ch in additional_chars:
                 cp = ord(ch)
                 # Skip if already in the embedded cmap (defensive — caller
                 # should have routed through Tier 1 first).
-                if cp in (embedded.getBestCmap() or {}):
+                present = (embedded.getBestCmap() or {}).get(cp)
+                if present is not None and _is_drawn(embedded, present, ch):
                     continue
-                new_gid = _inject_glyph_in_place(embedded, system, ch)
-
-                new_cmap_entries[new_gid] = ch
+                new_gid = _inject_glyph_in_place(embedded, system, ch, taken)
                 # Width comes from the newly-injected glyph's hmtx entry
                 # (which we just copied from the system font).
                 glyph_name = (system.getBestCmap() or {})[cp]
                 raw_w = float(system["hmtx"][glyph_name][0])
-                new_w_entries[new_gid] = raw_w * 1000.0 / units_per_em
+                glyphs[ch] = (new_gid, raw_w * 1000.0 / units_per_em)
+                if _glyph_table(cid_font) is None:
+                    taken.add(new_gid)
 
-            if not new_cmap_entries:
+            if not glyphs:
                 # Every requested char was already in the embedded cmap —
                 # nothing to do at the font level. Caller's PDF-level
                 # metadata is already up to date via Tier 1 or a previous
@@ -2083,19 +2172,12 @@ def _extend_tier2(
             # the just-injected glyphs are observed on the next query
             # without explicit invalidation.
 
-            # Apply PDF-level metadata updates using Tier 1 helpers.
-            _append_to_unicode_cmap(font_dict, new_cmap_entries, pdf)
-            _append_w_entries(cid_font, new_w_entries)
-            _update_cid_to_gid_map(
-                cid_font,
-                {cid: cid for cid in new_cmap_entries},
-                pdf,
-            )
+            _enter_glyphs(pdf, font_dict, cid_font, glyphs)
 
             logger.info(
                 "Tier 1.5 (in-place glyph injection) from %s: %d new glyph(s) appended",
                 system_path,
-                len(new_cmap_entries),
+                len(glyphs),
             )
             return "full_extension"
         finally:

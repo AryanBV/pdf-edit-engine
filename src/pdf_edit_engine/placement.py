@@ -39,6 +39,7 @@ from pdf_edit_engine.pagetext import (
     link_box,
     links,
     read_page,
+    right_edge,
     shift_drawing,
     shift_link,
     without_glyphs,
@@ -498,7 +499,7 @@ class _Line:
         self._collect()
         self._tie()
         self._left = min([self._start, *(t.x for t in self.before)])
-        self._right = max([self._end, *(t.x + t.width for t in self.behind)])
+        self._right = max([self._end, *(t.x + t.width for t in self.behind if not t.blank)])
         # Part of the growth that goes to the left: all of it when the line is
         # aligned on the right, half when it is centred.
         self.leftwards = self._alignment()
@@ -599,7 +600,7 @@ class _Line:
         right edge, not their left one. In doubt a line starts at its place.
         """
         tokens = [t for s in self._text.shows.values() if s.upright for t in s.glyphs()]
-        page_left, page_right = min(t.x for t in tokens), max(t.x + t.width for t in tokens)
+        page_left, page_right = min(t.x for t in tokens), right_edge(tokens)
         width = self._right - self._left
         # Half the text's width or more is a line of a paragraph, not a number.
         area = page_right - page_left
@@ -609,6 +610,7 @@ class _Line:
             for row in self._text.rows(self._em)
             for column in columns_of(row, self._em)
             if abs(row.y - self._base) > 0.5 * self._em
+            and any(not token.blank for token, _ in column.cells)
         ]
 
         def same(a: float, b: float) -> bool:
@@ -691,7 +693,7 @@ class _Line:
             return box[2] - 2 * self._em
         tokens = [t for s in self._text.shows.values() if s.upright for t in s.glyphs()]
         left = max(0.0, min(t.x for t in tokens) - box[0])
-        widest = max(t.x + t.width for t in tokens)
+        widest = right_edge(tokens)
         # The same the other way round, for lines that grow to the left.
         edge = min(min(t.x for t in tokens), box[0] + max(0.0, box[2] - widest))
         self._wall = max(self._wall, edge - CLEARANCE * self._em)
