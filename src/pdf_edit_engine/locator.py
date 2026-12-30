@@ -239,7 +239,7 @@ class ContentStreamInterpreter:
             elif isinstance(item, pikepdf.String):
                 raw = bytes(item)
                 # Every string counts, also one that shows nothing: the index is
-                # how ``surgeon`` finds the string again (``_nth_string_index``).
+                # how an edit finds the string again (``pagetext``).
                 fragment, frag_idx = frag_idx, frag_idx + 1
                 if not raw:
                     continue

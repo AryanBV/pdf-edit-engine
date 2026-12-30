@@ -40,6 +40,7 @@ from pdf_edit_engine.pagetext import (
     rows_of,
     shift_drawing,
     shift_link,
+    without_glyphs,
     write_change,
 )
 from pdf_edit_engine.rewrap import column_edge, rewrap
@@ -129,6 +130,23 @@ def place_text(
         rotated=next((d.rotated for d in done if d.rotated is not None), None),
         right=max(d.right for d in done),
     )
+
+
+def delete_text(
+    ops: _Ops,
+    page: pikepdf.Page,
+    characters: list[TextCharacter],
+    resolver: FontResolver,
+    width_cache: GlyphWidthCache,
+    resolver_cache: FontResolverCache,
+) -> bool:
+    """Take matched characters out of ``ops``; text placed after them stays put.
+
+    Returns:
+        True when the page, read again, shows everything but those characters.
+    """
+    edit = _Edit(ops, page, resolver, width_cache, resolver_cache, None)
+    return edit.delete(characters)
 
 
 def line_has_room(
@@ -282,6 +300,15 @@ class _Edit:
         patch.update(write_change(text, change))
         self._write(patch)
         return True
+
+    def delete(self, characters: list[TextCharacter]) -> bool:
+        """Take the characters out, then read the page again to see that they are gone."""
+        text = self._read()
+        gone = {t.key for t in self._find(text, characters)}
+        left = [t.raw for i in text.shows for t in text.shows[i].glyphs() if t.key not in gone]
+        self._write({i: [without_glyphs(text, i, gone)] for i in {key[0] for key in gone}})
+        text = self._read()
+        return left == [t.raw for i in text.shows for t in text.shows[i].glyphs()]
 
     def fits(self, characters: list[TextCharacter], growth: float) -> bool:
         """True when the line of the match can get ``growth`` longer."""
@@ -584,8 +611,11 @@ class _Line:
         middle = (self._left + self._right) / 2
         sheet = [float(v) for v in self._page.cropbox]
         centred = [c for c in others if same((c.left + c.right) / 2, middle)]
-        on_sheet = same((sheet[0] + sheet[2]) / 2, middle)
-        return 0.5 if centred or (on_sheet and self._left - page_left > 2 * self._em) else 0.0
+        # A full line of text stands in the middle of the sheet as well.
+        indented = self._left - page_left > 2 * self._em
+        short = width < 0.6 * (sheet[2] - sheet[0])
+        on_sheet = same((sheet[0] + sheet[2]) / 2, middle) and (indented or short)
+        return 0.5 if centred or on_sheet else 0.0
 
     # What is drawn around it ─────────────────────────────────────────
 

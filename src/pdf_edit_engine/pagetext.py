@@ -526,6 +526,10 @@ class _Array:
             self.items.append(pikepdf.String(bytes(self._string)))
             self._string = bytearray()
 
+    def items_so_far(self) -> list[object]:
+        self._close()
+        return self.items
+
     def take(self) -> list[Any]:
         """The instruction for what was written so far, and an empty array again."""
         self._close()
@@ -630,6 +634,30 @@ def _write_show(
             word, char, _ = _operands(text.ops[show.index])
             out = [_instruction("Tw", word), _instruction("Tc", char), *out]
     return out, cursor, line
+
+
+def without_glyphs(text: PageText, index: int, keys: set[Key]) -> Any:
+    """Show operator ``index`` without some of its glyphs.
+
+    The operator stays, with an empty operand if nothing is left: removing it
+    would shift the instructions other matches point to (INV-B-10, INV-B-11).
+    What followed the glyphs in the same operator closes up.
+    """
+    inst = text.ops[index]
+    operands = _operands(inst)
+    array = _Array()
+    kept = b""
+    for token, dropped in _with_drops(text.shows[index], Change(drop=keys)):
+        if dropped:
+            continue
+        kept += token.raw
+        if token.raw:
+            array.glyph(token.raw)
+        else:
+            array.number(token.number)
+    op = _op(inst)
+    operands[-1] = pikepdf.Array(array.items_so_far()) if op == "TJ" else pikepdf.String(kept)
+    return _instruction(op, *operands)
 
 
 def _less(cursor: Vec, advance: Vec, part: float) -> Vec:
