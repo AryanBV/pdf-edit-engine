@@ -9,7 +9,7 @@ import os
 import struct
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import pikepdf
 from fontTools.ttLib import TTFont, TTLibError, newTable  # type: ignore[import-untyped]
@@ -1096,23 +1096,46 @@ def _pad_glyph_order(embedded: TTFont, target_length: int) -> None:
     embedded["maxp"].numGlyphs = len(embedded.getGlyphOrder())
 
 
-def _same_shape(embedded: TTFont, system: TTFont, glyph_name: str) -> bool:
+def _same_shape(
+    embedded: TTFont, system: TTFont, glyph_name: str, known: dict[str, bool] | None = None
+) -> bool:
     """True when ``embedded`` has a glyph of this name with the outline ``system`` gives it.
 
     The name alone proves nothing. A subset that keeps glyph numbers (Chrome's
     does) keeps dropped glyphs by name without their outline, and a look-alike
     font may use the same name for another glyph.
-    """
-    from fontTools.pens.recordingPen import DecomposingRecordingPen  # type: ignore[import-untyped]
 
+    The embedded font is not trusted: its composites are compared part by part
+    along those of ``system``, never expanded, so parts that contain each other
+    or multiply cannot keep this busy. ``known`` holds the glyphs compared so far.
+    """
+    known = {} if known is None else known
+    if glyph_name in known:
+        return known[glyph_name]
+    known[glyph_name] = False  # a glyph that contains itself is not the same
     if glyph_name not in embedded.getGlyphOrder():
         return False
-    outlines = []
-    for font in (embedded, system):
-        pen = DecomposingRecordingPen(font.getGlyphSet())
-        font.getGlyphSet()[glyph_name].draw(pen)
-        outlines.append(pen.value)
-    return bool(outlines[0] == outlines[1])
+    ours, theirs = embedded["glyf"][glyph_name], system["glyf"][glyph_name]
+    if ours.isComposite() != theirs.isComposite():
+        return False
+    if theirs.isComposite():
+        parts = [[_placed_part(c) for c in g.components] for g in (ours, theirs)]
+        same = parts[0] == parts[1] and all(
+            _same_shape(embedded, system, c.glyphName, known) for c in theirs.components
+        )
+    else:
+        outlines = [
+            g.getCoordinates(font["glyf"]) for g, font in ((ours, embedded), (theirs, system))
+        ]
+        same = all(list(a) == list(b) for a, b in zip(*outlines, strict=True))
+    known[glyph_name] = same
+    return same
+
+
+def _placed_part(component: Any) -> tuple[object, ...]:
+    """A composite's part: which glyph, and how it is placed and scaled."""
+    name, transform = component.getComponentInfo()
+    return (name, transform)
 
 
 def _free_glyph_name(embedded: TTFont, glyph_name: str) -> str:
@@ -1228,8 +1251,9 @@ def _inject_glyph_in_place(
     # Recursively inject composite components (leaves first)
     components = _collect_component_names(system_glyph, system)
     renamed: dict[str, str] = {}
+    known: dict[str, bool] = {}
     for comp_name in components:
-        if _same_shape(embedded, system, comp_name):
+        if _same_shape(embedded, system, comp_name, known):
             continue
         if comp_name not in system["glyf"].glyphs:
             raise FontNotFoundError(f"composite component {comp_name!r} missing from system font")

@@ -951,3 +951,30 @@ class TestInjectedGlyphHasItsShape:
         assert embedded["hmtx"][name] == system["hmtx"]["eacute"]
         after = {n: embedded["glyf"][n].numberOfContours for n in untouched}
         assert after == untouched
+
+    def test_a_hostile_font_does_not_keep_it_busy(self) -> None:
+        """Parts that contain each other, or double at every step for 60 steps."""
+        import time
+
+        from fontTools.pens.ttGlyphPen import TTGlyphPen
+
+        from pdf_edit_engine.fonts import _inject_glyph_in_place
+
+        for shape in ("circle", "doubling"):
+            embedded, system = self._subset("abce€")
+            names = ["acute", *(f"x{n}" for n in range(60))]
+            for name in names[1:]:
+                embedded["glyf"][name] = TTGlyphPen(None).glyph()
+                embedded["hmtx"][name] = (0, 0)
+            for n, name in enumerate(names):
+                pen = TTGlyphPen(dict.fromkeys(names))
+                if n + 1 < len(names) or shape == "circle":
+                    part = names[(n + 1) % len(names)]
+                    pen.addComponent(part, (1, 0, 0, 1, 0, 0))
+                    pen.addComponent(part, (1, 0, 0, 1, 9, 0))
+                embedded["glyf"][name] = pen.glyph()
+            started = time.monotonic()
+            gid = _inject_glyph_in_place(embedded, system, "é")
+            assert time.monotonic() - started < 2
+            added = embedded["glyf"][embedded.getGlyphOrder()[gid]]
+            assert "acute" not in [part.glyphName for part in added.components]
