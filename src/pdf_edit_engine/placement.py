@@ -23,6 +23,7 @@ from pdf_edit_engine.pagetext import (
     Bundle,
     Change,
     Drawn,
+    Instruction,
     Key,
     Linear,
     NewText,
@@ -34,10 +35,10 @@ from pdf_edit_engine.pagetext import (
     can_move,
     columns_of,
     glyph_length,
+    instructions,
     link_box,
     links,
     read_page,
-    rows_of,
     shift_drawing,
     shift_link,
     without_glyphs,
@@ -229,6 +230,8 @@ class _Edit:
         """Read the page as it is now, edits made so far included."""
         self._flat, self._slots = [], []
         for slot, inst in enumerate(self._ops):
+            if not isinstance(inst, (Instruction, Bundle)):
+                inst = self._ops[slot] = instructions([inst])[0]
             for one in inst if isinstance(inst, Bundle) else [inst]:
                 self._flat.append(one)
                 self._slots.append(slot)
@@ -241,9 +244,8 @@ class _Edit:
         for i, slot in enumerate(self._slots):
             if slot in touched:
                 contents[slot] += patch.get(i, [self._flat[i]])
-        for slot, instructions in contents.items():
-            single = len(instructions) == 1
-            self._ops[slot] = instructions[0] if single else Bundle(instructions)
+        for slot, written in contents.items():
+            self._ops[slot] = written[0] if len(written) == 1 else Bundle(written)
 
     def _encode(self, new_text: str) -> bytes:
         return self._resolver.encode(new_text, _observed=self._observed) if new_text else b""
@@ -592,7 +594,7 @@ class _Line:
             wide = False
         others = [
             column
-            for row in rows_of(self._text, self._em)
+            for row in self._text.rows(self._em)
             for column in columns_of(row, self._em)
             if abs(row.y - self._base) > 0.5 * self._em
         ]

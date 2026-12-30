@@ -230,13 +230,17 @@ class GlyphWidthCache:
             Width in font units: the listed one, else the font's own default
             (``/DW``, ``/MissingWidth``), else 600 when the font cannot be read.
         """
+        return self.table(page, font_name).width_of(char_code)
+
+    def table(self, page: pikepdf.Page, font_name: str) -> GlyphWidths:
+        """Return all widths of a font at once, for code that measures whole pages."""
         font_obj = self._resolve_font_obj(page, font_name)
         if font_obj is None:
-            return DEFAULT_WIDTH
+            return GlyphWidths()
         key = width_cache_key(font_obj, font_name)
         if key not in self._cache:
             self._cache[key] = self._parse_widths(font_obj, font_name)
-        return self._cache[key].width_of(char_code)
+        return self._cache[key]
 
     def _resolve_font_obj(
         self,

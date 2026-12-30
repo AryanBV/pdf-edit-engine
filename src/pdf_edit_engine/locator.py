@@ -360,13 +360,15 @@ class ContentStreamInterpreter:
             n_sub = len(cid_text) if cid_text else 1
             sub_width = width_ts / n_sub
 
+            x, y = self._tracker.get_text_position()
+            # The letters of a ligature stand side by side in its glyph.
+            step = sub_width * font_size * self._tracker.horizontal_scaling
             for sub_ci, ch in enumerate(cid_text):
-                pos = self._tracker.get_text_position()
                 chars.append(
                     TextCharacter(
                         unicode_char=ch,
-                        page_x=pos[0],
-                        page_y=pos[1],
+                        page_x=x + sub_ci * step * a,
+                        page_y=y + sub_ci * step * b,
                         width=sub_width * font_size * x_scale,
                         height=height,
                         font_name=font_name,
