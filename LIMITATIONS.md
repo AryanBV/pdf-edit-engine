@@ -3,14 +3,18 @@
 ## Text editing
 
 - Cross-paragraph reflow is not supported — text reflows within a single paragraph only
-- Mixed-font paragraphs (e.g., bold words within regular text) lose inline formatting during reflow
+- On pages that are neither scaled nor shifted (reportlab), a line that is full goes through `reflow_paragraph`: bold words within regular text lose their formatting there, and rows of a table without borders can be taken for one paragraph. On all other pages, files printed by Chrome included, the glyphs themselves move and keep their formatting
+- `replace_block` and `insert_text_block` refuse pages that are scaled, flipped or shifted, files printed by Chrome included (`rotated_text_unsupported`, no output written); use `replace` there. `delete_block` works on them but leaves the gap open (`positioning_adjustment_skipped`)
+- Lines get no shorter: when the new text is shorter, the words of the next line are not pulled up
+- When a paragraph is full to its last line and other text stands right below it, the edited line is set tighter instead (`kerning_compressed`)
+- A phrase that runs over a line end is found only with the line break in it (`"first\nsecond"`)
 - Text inside Form XObjects (reusable content streams) is not found or edited
-- Justified text may lose justification after reflow (replaced with left-aligned)
+- Justified text may lose justification after `reflow_paragraph` (replaced with left-aligned)
 - Empty string replacement removes the text visually but leaves the operator structure intact
 
 ## Transformed text
 
-- Rotated text (non-zero CTM rotation) is extracted correctly and `find()` returns matches for small angles (tested up to 5 degrees). Replacement positioning under rotation has not been extensively tested.
+- Rotated text (non-zero CTM rotation) is extracted correctly and `find()` returns matches for small angles (tested up to 5 degrees). A replacement there is fitted to the old width and the words after it stay where they are (`positioning_adjustment_skipped`)
 - Horizontally scaled text (CTM Tz) is found and replaceable — the engine correctly handles width changes.
 - Very small text (6pt) is found and replaceable.
 - Character spacing (`Tc` operator) is handled correctly — text is stored as a single string in the content stream, not as individual characters with spaces.
