@@ -69,6 +69,8 @@ Benchmarks on a typical developer machine (Windows 11, Python 3.12, WinAnsi PDFs
 
 Identity-H CIDFont PDFs (Chrome, Google Docs, Word) may be slower due to CMap parsing and width lookups. Performance scales linearly with page count.
 
+Each edit reads its page again, so many matches on one dense page add up: all 480 cells of a full-page table take 5 to 12 seconds with `replace_all` (v0.2.1, laptop).
+
 ## PDF compatibility
 
 - Encrypted PDFs require the password to open, but once it is provided they are edited and re-saved with their encryption preserved as of v0.2.0 (A2.3 — re-encrypted with the same algorithm and permissions; a genuine re-encryption failure falls back to an unencrypted save and surfaces an `encryption_dropped` Degradation)

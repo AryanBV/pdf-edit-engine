@@ -51,7 +51,8 @@ an output file. In files saved by Word new spaces were drawn as boxes.
   "office" into "atce". A word that starts with one ("files") was refused.
 - A font whose `/ToUnicode` has a ligature could not get new letters when it is
   a CFF font: a bare `TypeError`.
-- Damaged entries in `/Annots` or a `TJ` array no longer stop an edit.
+- Damaged entries in `/Annots` or a `TJ` array no longer stop an edit, nor does
+  a number elsewhere on the page that is too large for any page.
 - Widths: a CIDFont's `/DW` was ignored, and the standard 14 fonts without
   `/Widths` were measured as 600 for every letter.
 - The words after an edit moved the wrong way: a longer word pulled the next
@@ -73,6 +74,19 @@ an output file. In files saved by Word new spaces were drawn as boxes.
 - A deletion succeeds only if the page, read again, shows everything but the
   deleted characters.
 - The letters of a ligature have their own positions instead of sharing one.
+
+### Security
+
+- fontTools 4.69.1 or later is required. Older versions unpack a WOFF font, which
+  a hostile PDF may embed, to any size (GHSA-868m-5w35-h9cq).
+- A range in a font's `/W` is read up to the last code there can be. A dozen
+  bytes there could take more than a gigabyte.
+
+### Slower than before
+
+- `replace_all` and `batch_replace` read the page again after every edit, to place
+  the next one right. A few matches on a page do not show it. Replacing all 480
+  cells of a full-page table takes 5 to 12 seconds on a laptop.
 
 ## [0.2.0] — 2026-06-02
 

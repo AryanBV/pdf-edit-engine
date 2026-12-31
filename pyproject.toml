@@ -26,10 +26,13 @@ dependencies = [
     # that surfaced on adversarial fuzzing; lxml<7 because pikepdf 10
     # is not yet validated against the lxml 7.x line.
     "pikepdf>=10,<11",
-    # F-A-RANGE: fontTools>=4.60.2 ships the TTFont composite-graph
+    # F-A-RANGE: fontTools>=4.60.2 shipped the TTFont composite-graph
     # bound that prevents the deep-glyph-chain DoS class addressed by
     # commit 05's MAX_COMPOSITE_DEPTH cap.
-    "fonttools>=4.60.2,<5",
+    # GHSA-868m-5w35-h9cq: before 4.69 a WOFF font, which a hostile PDF may
+    # embed, unpacks to any size. 4.69.0 was withdrawn from PyPI; 4.69.1 is
+    # the same code.
+    "fonttools>=4.69.1,<5",
     # F-A-RANGE: pdfminer.six>=20251230 corrects an incremental-update
     # parser regression that mis-extracted text from PDFs with linearized
     # xref tables.

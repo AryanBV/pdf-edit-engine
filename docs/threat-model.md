@@ -26,7 +26,9 @@ local artefacts) and the v0.1.3 release notes in `docs/`.
 - **Dependency-supply CVEs in pikepdf / fontTools / pdfminer.six /
   pip.** Mitigated by the dep-floor bumps in v0.1.3 (commit 08):
   `pikepdf>=10`, `fontTools>=4.60.2`, `pdfminer.six>=20251230`,
-  `lxml<7`, dev `pip>=25`. `pip-audit` is a release-gate.
+  `lxml<7`, dev `pip>=25`. `pip-audit` is a release-gate. Since v0.2.1
+  `fontTools>=4.69.1`, which bounds what an embedded WOFF font unpacks to
+  (GHSA-868m-5w35-h9cq).
 
 ## Out of scope for v0.1.3
 
