@@ -657,6 +657,40 @@ def detect_paragraphs(
         pdf.close()
 
 
+def _with_replacement(paragraph: Paragraph, match: TextMatch, new_text: str) -> str:
+    """The text of the paragraph with the match replaced, and not a word like it further up.
+
+    Raises:
+        ReflowError: If the match is not in the paragraph as it was read.
+    """
+    lines = _group_elements_into_lines(paragraph.elements, paragraph.font_size)
+    places = [
+        (ch.operator_index, ch.tj_fragment_index, ch.byte_position, ch.unicode_char)
+        for line in lines
+        for element in line
+        for ch in element.characters or []
+        if not ch.unicode_char.isspace()
+    ]
+    # Joining the elements added spaces and line breaks but no letters.
+    letters = [n for n, ch in enumerate(paragraph.full_text) if not ch.isspace()]
+    wanted = [
+        (ch.operator_index, ch.tj_fragment_index, ch.byte_position, ch.unicode_char)
+        for ch in match.characters
+        if not ch.unicode_char.isspace()
+    ]
+    if len(letters) != len(places) or not wanted or wanted[0] not in places:
+        raise ReflowError("the match is not in the paragraph as it was read")
+    at = places.index(wanted[0])
+    if places[at : at + len(wanted)] != wanted:
+        raise ReflowError("the match is not in one piece in the paragraph")
+    start, end = letters[at], letters[at + len(wanted) - 1] + 1
+    # Spaces at the ends of the match are part of it.
+    text = match.matched_text
+    start -= len(text) - len(text.lstrip())
+    end += len(text) - len(text.rstrip())
+    return paragraph.full_text[: max(0, start)] + new_text + paragraph.full_text[end:]
+
+
 def find_paragraph_for_match(
     paragraphs: list[Paragraph],
     match: TextMatch,
@@ -1494,7 +1528,7 @@ def reflow_paragraph(
 
     # 1. Substitute text in paragraph, then join lines for proper reflow.
     # The \n in full_text are artifacts of element grouping, not hard breaks.
-    new_para_text = paragraph.full_text.replace(match.matched_text, new_text, 1)
+    new_para_text = _with_replacement(paragraph, match, new_text)
     # E.7 (v0.2.0): element-grouping "\n" artifacts re-join with a per-boundary
     # separator. The PURE-LATIN fast path stays the blanket ``.replace("\n",
     # " ")`` (byte-identical to pre-E.7). For a non-Latin-simple paragraph each

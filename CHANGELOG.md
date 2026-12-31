@@ -6,9 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
-New words land where a person would put them. In files printed by Chrome they
-used to come out squeezed to about 77 percent, even when they were as wide as
-the old ones, and longer text was refused there without an output file.
+New words land where a person would put them, and the right word is changed. In
+files printed by Chrome they used to come out squeezed to about 77 percent, even
+when they were as wide as the old ones, and longer text was refused there without
+an output file. In files saved by Word new spaces were drawn as boxes.
 
 ### Changed
 
@@ -18,14 +19,19 @@ the old ones, and longer text was refused there without an output file.
   text was squeezed or stretched (`Tz`) into the space of the old text.
 - **Alignment is kept.** A sum in a right-aligned column grows to the left, a
   centred title to both sides.
-- **Full lines carry words over to the next line** on every page that is
-  scaled, flipped or shifted, which includes all files Chrome prints. The
-  glyphs themselves move, so bold words and links inside the paragraph
-  survive, and justified text stays justified. `reflow_applied` is set.
-- **Text that fits on its line stays on it.** On plain pages (reportlab) longer
-  text always went through `reflow_paragraph`, which broke titles into several
-  lines and ran table rows together. That now happens only for lines that are
-  really full.
+- **Full lines carry words over to the next line.** The glyphs themselves move,
+  so bold words, colours and links inside the paragraph survive, and justified
+  text stays justified. `reflow_applied` is set. Two lines are joined only when
+  the text shows that they belong together: the points of a list, the articles
+  of an invoice and the rows of a table stay apart.
+- **`reflow_paragraph` comes last.** It sets the paragraph anew in one font and
+  one colour, and used to do so for any longer text on a plain page (reportlab,
+  Word). It is now used only when words cannot be moved, and only for a
+  paragraph whose lines are one piece of text each, all in one font.
+- **A match that runs over several columns** ("Payment 104" in a table of
+  contents) is replaced column by column. When nobody can tell which word goes
+  where, the edit is refused with a warning.
+- Highlights, underlines and strike-outs move with their word, as links do.
 - **A squeeze is the last resort** and is spread over the whole line. It is
   still reported as `kerning_compressed` below 95 percent. `kerning_widened`
   now occurs on rotated text only.
@@ -35,6 +41,17 @@ the old ones, and longer text was refused there without an output file.
 
 ### Fixed
 
+- **The wrong word was changed.** On a plain page, when the paragraph was broken
+  anew, the first word like the match was replaced, whichever was asked for.
+- **One new character could change others all over the page.** A character that
+  was in the font file but had no code took the code of another one: in a file
+  saved by Word, adding a quotation mark turned every space into one.
+- New spaces in files saved by Word were drawn as the box for a missing glyph.
+- Letters were lost when a match ended inside a ligature: "of" to "at" turned
+  "office" into "atce". A word that starts with one ("files") was refused.
+- A font whose `/ToUnicode` has a ligature could not get new letters when it is
+  a CFF font: a bare `TypeError`.
+- Damaged entries in `/Annots` or a `TJ` array no longer stop an edit.
 - Widths: a CIDFont's `/DW` was ignored, and the standard 14 fonts without
   `/Widths` were measured as 600 for every letter.
 - The words after an edit moved the wrong way: a longer word pulled the next
