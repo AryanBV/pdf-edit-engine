@@ -45,7 +45,7 @@ from pdf_edit_engine.pagetext import (
     without_glyphs,
     write_change,
 )
-from pdf_edit_engine.rewrap import column_edge, rewrap
+from pdf_edit_engine.rewrap import column_edge, in_one_piece, rewrap
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -78,6 +78,7 @@ class Placement:
             the page and following text was therefore left alone, else ``None``.
         rewrapped: Words were carried over to another line.
         right: Where the new text would end at its natural width.
+        widow: A short word that stands alone on the last line after a re-wrap.
     """
 
     old_width: float
@@ -86,6 +87,7 @@ class Placement:
     rotated: Linear | None = None
     rewrapped: bool = False
     right: float = 0.0
+    widow: str = ""
 
 
 def place_text(
@@ -251,6 +253,36 @@ def stays_on_its_line(
     return edit.stays(characters, growth)
 
 
+def can_carry_over(
+    ops: _Ops,
+    page: pikepdf.Page,
+    characters: list[TextCharacter],
+    new_text: str,
+    resolver: FontResolver,
+    width_cache: GlyphWidthCache,
+    resolver_cache: FontResolverCache,
+) -> bool:
+    """True when :func:`place_text` can move words to the next line to make room."""
+    edit = _Edit(ops, page, resolver, width_cache, resolver_cache, None)
+    return edit.can_carry_over(characters, new_text)
+
+
+def is_in_one_piece(
+    ops: _Ops,
+    page: pikepdf.Page,
+    characters: list[TextCharacter],
+    resolver: FontResolver,
+    width_cache: GlyphWidthCache,
+    resolver_cache: FontResolverCache,
+) -> bool:
+    """True when the lines of the paragraph are one operator each, all in one font.
+
+    Only such a paragraph can be set anew without losing something.
+    """
+    edit = _Edit(ops, page, resolver, width_cache, resolver_cache, None)
+    return edit.is_in_one_piece(characters)
+
+
 def _split_lines(characters: list[TextCharacter]) -> list[list[TextCharacter]]:
     """Group matched characters by the line of text they stand on."""
     lines = [[characters[0]]]
@@ -386,8 +418,10 @@ class _Edit:
         slots = [(ch.operator_index, ch.tj_fragment_index, ch.byte_position) for ch in characters]
         return start[: len(start) - slots.count(slots[0])], end[slots.count(slots[-1]) :]
 
-    def _carry_over(self, text: PageText, matched: list[Token], codes: bytes, limit: float) -> bool:
-        """Fit the new text by moving words from line to line; False when that is not it."""
+    def _carry_over(
+        self, text: PageText, matched: list[Token], codes: bytes, limit: float
+    ) -> Change | None:
+        """Fit the new text by moving words from line to line; ``None`` when that is not it."""
         done = rewrap(
             text,
             self._page,
@@ -400,11 +434,11 @@ class _Edit:
             self._width_cache,
         )
         if done is None:
-            return False
+            return None
         change, patch = done
         patch.update(write_change(text, change))
         self._write(patch)
-        return True
+        return change
 
     def delete(self, characters: list[TextCharacter]) -> bool:
         """Take the characters out, then read the page again to see that they are gone."""
@@ -441,6 +475,33 @@ class _Edit:
             room = min(room, edge - line.right)
         return growth <= room
 
+    def can_carry_over(self, characters: list[TextCharacter], new_text: str) -> bool:
+        """See :func:`can_carry_over`."""
+        text = self._read()
+        matched = self._find(text, characters)
+        show = text.shows[matched[0].key[0]]
+        if not show.upright:
+            return False
+        line = _Line(text, self._page, show, _on_first_line(matched, show))
+        if line.leftwards:
+            return False
+        done = rewrap(
+            *(text, self._page, matched, self._encode(new_text), show, line.limit),
+            *(self._resolver, self._resolver_cache, self._width_cache),
+            dry_run=True,
+        )
+        return done is not None
+
+    def is_in_one_piece(self, characters: list[TextCharacter]) -> bool:
+        """See :func:`is_in_one_piece`."""
+        text = self._read()
+        matched = self._find(text, characters)
+        show = text.shows[matched[0].key[0]]
+        if not show.upright:
+            return True  # text that is turned is refused where it is set anew
+        rest = (self._resolver, self._resolver_cache, self._width_cache)
+        return in_one_piece(text, self._page, matched, show, *rest)
+
     def over_several_lines(
         self, characters: list[TextCharacter], new_text: str
     ) -> Placement | None:
@@ -452,10 +513,12 @@ class _Edit:
             return None
         codes = self._encode(new_text)
         line = _Line(text, self._page, shows[0], _on_first_line(matched, shows[0]))
-        if not self._carry_over(text, matched, codes, line.limit):
+        carried = self._carry_over(text, matched, codes, line.limit)
+        if carried is None:
             return None
         _, visible = glyph_length(codes, shows[0], self._page, self._width_cache)
-        return Placement(sum(t.width for t in matched), visible, rewrapped=True)
+        old_width = sum(t.width for t in matched)
+        return Placement(old_width, visible, rewrapped=True, widow=carried.widow)
 
     def on_one_line(
         self, characters: list[TextCharacter], new_text: str, rewrap_allowed: bool
@@ -486,8 +549,9 @@ class _Edit:
             line = _Line(text, self._page, show, matched)
             # A swap of letter for letter never re-wraps (INV-G-11).
             may_wrap = rewrap_allowed and in_place is None and growth > EPS and not line.leftwards
-            if may_wrap and self._carry_over(text, matched, codes, line.limit):
-                return Placement(old_width, visible, rewrapped=True)
+            carried = self._carry_over(text, matched, codes, line.limit) if may_wrap else None
+            if carried is not None:
+                return Placement(old_width, visible, rewrapped=True, widow=carried.widow)
             tight = growth > line.room() + 0.02 * show.height
             factor = line.tightness(growth) if tight else 1.0
             moved = line.place(growth, factor)

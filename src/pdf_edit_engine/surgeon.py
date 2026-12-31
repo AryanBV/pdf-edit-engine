@@ -33,7 +33,9 @@ from pdf_edit_engine.models import (
 )
 from pdf_edit_engine.pagetext import Bundle, expand, text_frame
 from pdf_edit_engine.placement import (
+    can_carry_over,
     delete_text,
+    is_in_one_piece,
     place_text,
     share_among_columns,
     stays_on_its_line,
@@ -906,6 +908,14 @@ def _apply_single_replacement(
             _, squeezed = _kerning_decision(placed.squeeze)
             if squeezed is not None:
                 kerning_degradations.append(squeezed)
+        if placed.widow:
+            positioning_degradations.append(
+                Degradation(
+                    kind="line_break_quality_degraded",
+                    detail=f"last_word={placed.widow!r}",
+                    severity="info",
+                )
+            )
         width_delta = placed.new_width - placed.old_width
         if placed.rotated is not None and abs(width_delta) > 0.5:
             positioning_degradations.append(_positioning_skipped(placed.rotated, width_delta))
@@ -1228,8 +1238,12 @@ def _needs_reflow(
     frame = text_frame(ops, min(match.operator_refs))
     if not frame.upright:
         return True
-    return frame.neutral and not stays_on_its_line(
-        ops, page, match.characters, growth, resolver, width_cache, resolver_cache
+    rest = (resolver, width_cache, resolver_cache)
+    return (
+        frame.neutral
+        and not stays_on_its_line(ops, page, match.characters, growth, *rest)
+        and not can_carry_over(ops, page, match.characters, new_text, *rest)
+        and is_in_one_piece(ops, page, match.characters, *rest)
     )
 
 

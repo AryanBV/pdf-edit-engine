@@ -25,11 +25,15 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pikepdf
 
 from pdf_edit_engine import find, replace
 from pdf_edit_engine.models import FONT_AFFECTING_KINDS
+
+if TYPE_CHECKING:
+    import pytest
 
 # tests/ is on sys.path via conftest; corpus_builders is a package under it.
 _TESTS_DIR = Path(__file__).resolve().parent.parent
@@ -108,14 +112,20 @@ def test_inv_f_9_unpreservable_color_surfaces_typed_degradation(tmp_path: Path) 
         )
 
 
-def test_inv_f_9_genuine_multicolor_run_surfaces_degradation(tmp_path: Path) -> None:
+def test_inv_f_9_genuine_multicolor_run_surfaces_degradation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A genuinely multi-color paragraph still surfaces color_space_approximated.
 
     Regression guard against over-suppression: when the paragraph's lines carry
     truly distinct fills (red / blue / green), reflow collapses to element[0]'s
     color on re-wrap and MUST surface the loss via a typed
     ``color_space_approximated(multi_color_run)`` degradation.
+
+    ``place_text`` moves the glyphs that are there and keeps every colour, so
+    the paragraph is only set anew where that cannot be done.
     """
+    monkeypatch.setattr("pdf_edit_engine.surgeon.can_carry_over", lambda *args: False)
     src = tmp_path / "multicolor_run.pdf"
     build_genuine_multicolor_run_pdf(src)
     out = tmp_path / "multicolor_out.pdf"

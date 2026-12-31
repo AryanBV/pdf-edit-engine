@@ -313,6 +313,11 @@ class GraphicsStateTracker:
         return self._word_spacing
 
     @property
+    def declared_leading(self) -> float:
+        """The line distance the file states for the current line, 0 when it states none."""
+        return self._leading if self._leading_active else 0.0
+
+    @property
     def horizontal_scaling(self) -> float:
         """Horizontal scaling as a factor (``Tz`` / 100)."""
         return self._horiz_scaling

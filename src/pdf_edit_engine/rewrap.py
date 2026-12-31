@@ -63,6 +63,7 @@ _MIN_COLUMN = 15.0  # narrower blocks are lists and addresses, not wrapped text
 _DEFAULT_LEADING = 1.4
 _AIR_BELOW = 0.55  # under the baseline of a new line, before whatever comes next
 _SHORT = 0.6  # of the column: a line that is not full
+_WIDOW = 4  # letters; a last line of one word no longer than this is worth a note
 _CELL = 8.0  # text beside the line that is narrower than this is a table's
 _TABLE_STEP = 1.7  # lines with text beside them that are further apart are, too
 _MARKER = 3.0  # a bullet or a number stands no further to the left
@@ -113,6 +114,8 @@ def rewrap(
     resolver: FontResolver,
     resolver_cache: FontResolverCache,
     width_cache: GlyphWidthCache,
+    *,
+    dry_run: bool = False,
 ) -> tuple[Change, dict[int, list[Any]]] | None:
     """Fit new text into its paragraph by moving words from line to line.
 
@@ -126,13 +129,14 @@ def rewrap(
         resolver: Resolver of the new text's font.
         resolver_cache: Font resolver cache.
         width_cache: Glyph width cache.
+        dry_run: Leave the links of the page where they are.
 
     Returns:
         The change to write and the instructions of moved drawings; ``None``
         when nothing has to change lines, or when it cannot be done safely.
     """
     job = _Rewrap(text, page, show, limit, resolver, resolver_cache, width_cache)
-    return job.run(matched, codes)
+    return job.run(matched, codes, dry_run)
 
 
 def column_edge(
@@ -148,6 +152,20 @@ def column_edge(
     """Right edge of the column the matched glyphs stand in: ``limit`` or less."""
     job = _Rewrap(text, page, show, limit, resolver, resolver_cache, width_cache)
     return job.edge(matched)
+
+
+def in_one_piece(
+    text: PageText,
+    page: pikepdf.Page,
+    matched: list[Token],
+    show: Show,
+    resolver: FontResolver,
+    resolver_cache: FontResolverCache,
+    width_cache: GlyphWidthCache,
+) -> bool:
+    """True when each line of the paragraph is one piece of text, all in one font."""
+    job = _Rewrap(text, page, show, math.inf, resolver, resolver_cache, width_cache)
+    return job.in_one_piece(matched)
 
 
 class _Rewrap:
@@ -174,7 +192,9 @@ class _Rewrap:
         self._justified = False
         self._columns = text.columns(show.height)
 
-    def run(self, matched: list[Token], codes: bytes) -> tuple[Change, dict[int, list[Any]]] | None:
+    def run(
+        self, matched: list[Token], codes: bytes, dry_run: bool
+    ) -> tuple[Change, dict[int, list[Any]]] | None:
         rows, leading = self._paragraph(matched)
         if not rows:
             return None
@@ -193,14 +213,25 @@ class _Rewrap:
         while len(lines) < used:
             lines.append(lines[-1] - leading)
         change = self._change(placed, rows, lines, matched)
+        if change is not None and len(rows) <= used > 1:
+            change.widow = self._widow([atom for atom, _, row in placed if row == used - 1])
         if change is None or not self._free(rows, lines, mine):
             return None
-        patch = self._carry_drawings(rows, change)
+        patch = self._carry_drawings(rows, change, dry_run)
         return None if patch is None else (change, patch)
 
     def edge(self, matched: list[Token]) -> float:
         self._paragraph(matched)
         return self._limit
+
+    def in_one_piece(self, matched: list[Token]) -> bool:
+        at, column = self._text.columns_at(matched[0].key, self._em)
+        mine = self._columns[at][column]
+        lines = [mine, *self._neighbours(mine, range(at - 1, -1, -1), up=True)]
+        lines += self._neighbours(mine, range(at + 1, len(self._columns)), up=False)
+        pieces = [{show.index: show for _, show in line.cells} for line in lines]
+        fonts = {(show.font, show.size) for piece in pieces for show in piece.values()}
+        return all(len(piece) == 1 for piece in pieces) and len(fonts) == 1
 
     # Finding the paragraph ───────────────────────────────────────────
 
@@ -293,6 +324,8 @@ class _Rewrap:
         if len(block) > 1:
             n = next(i for i, row in enumerate(block) if row is flowing[-1])
             leading = block[n - 1].y - block[n].y if n else block[0].y - block[1].y
+        elif _MIN_LEADING * self._em <= self._show.leading <= _MAX_LEADING * self._em:
+            leading = self._show.leading
         else:
             leading = self._usual_leading(rows)
         self._justified = self._is_justified(block)
@@ -545,19 +578,35 @@ class _Rewrap:
                 stretch = max(0.0, self._limit - EPS - left - end) / (len(line) - 1)
             for word in line:
                 for atom, offset in zip([*word.letters, *word.blanks], word.offsets, strict=True):
+                    if (
+                        atom.blank
+                        and atom.token is None
+                        and word is line[-1]
+                        and line is not lines[-1]
+                    ):
+                        continue  # nobody needs a new space at the end of a line
                     placed.append((atom, x + offset, row))
                 x += word.width + word.space + stretch
         return placed
+
+    def _widow(self, line: list[_Atom]) -> str:
+        """The word of a line that is one short word, else nothing."""
+        words = "".join(self._read(atom) for atom in line).split()
+        return words[0] if len(words) == 1 and len(words[0]) <= _WIDOW else ""
+
+    def _read(self, atom: _Atom) -> str:
+        if atom.token is not None:
+            return self._decode(atom.token, self._text.shows[atom.token.key[0]])
+        return self._decode(Token(_NO_KEY, atom.raw, 0.0, 0.0, 0.0, 0.0, ZERO), self._show)
 
     def _hyphen_moves(self, word: _Word, following: _Word) -> bool:
         """True for a word that was parted at the end of a line and would now stand in one.
 
         Whether "communi-cation" keeps its hyphen the page does not say.
         """
-        last = word.letters[-1].token if word.letters else None
-        if last is None or following.starts_row is None:
+        if not word.letters or word.letters[-1].token is None or following.starts_row is None:
             return False
-        return self._decode(last, self._text.shows[last.key[0]]) in _HYPHENS
+        return self._read(word.letters[-1]) in _HYPHENS
 
     def _left(self, rows: list[Row], row: int) -> float:
         return rows[min(row, len(rows) - 1)].left
@@ -620,7 +669,9 @@ class _Rewrap:
                 return False
         return True
 
-    def _carry_drawings(self, rows: list[Row], change: Change) -> dict[int, list[Any]] | None:
+    def _carry_drawings(
+        self, rows: list[Row], change: Change, dry_run: bool
+    ) -> dict[int, list[Any]] | None:
         """Move underlines, backgrounds and links with the words they belong to."""
         patch: dict[int, list[Any]] = {}
         moved_links: list[tuple[Any, Vec]] = []
@@ -637,6 +688,8 @@ class _Rewrap:
             if by is None:
                 return None
             moved_links.append((link, by))
+        if dry_run:
+            return patch
         for link, by in moved_links:
             if math.hypot(*by) > EPS:
                 shift_link(link, _plus(by[0]), _plus(by[1]))

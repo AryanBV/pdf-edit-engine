@@ -48,6 +48,7 @@ class Glyph:
     x1: float
     y: float
     font: str
+    colour: object = None
 
 
 def glyphs(path: Path | str) -> list[Glyph]:
@@ -56,7 +57,9 @@ def glyphs(path: Path | str) -> list[Glyph]:
 
     def walk(item: object) -> None:
         if isinstance(item, LTChar):
-            found.append(Glyph(item.get_text(), item.x0, item.x1, item.matrix[5], item.fontname))
+            place = (item.x0, item.x1, item.matrix[5])
+            colour = item.graphicstate.ncolor
+            found.append(Glyph(item.get_text(), *place, item.fontname, colour))
         elif hasattr(item, "__iter__"):
             for child in item:
                 walk(child)
@@ -660,6 +663,62 @@ def test_words_flow_from_line_to_line(tmp_path: Path, out: Path, old: str, new: 
     ys = [line[0].y for line in lines_of(out)]
     for upper, lower in zip(ys, ys[1:], strict=False):
         assert upper - lower == pytest.approx(18, abs=TOLERANCE)
+
+
+@pytest.mark.parametrize("matrix", ["1 0 0 1 0 0", "0.5 0 0 0.5 0 0"])
+def test_colours_and_line_distance_survive_a_full_line(
+    tmp_path: Path, out: Path, matrix: str
+) -> None:
+    """A page without a scale of its own (reportlab, Word) had its paragraph set anew, in
+    one font and colour, and in a Word file partly on top of the next line."""
+    scale = 1 / float(matrix.split()[0])
+
+    def stream(font: EmbeddedFont) -> str:
+        ops = [f"q {matrix} cm"]
+        for n, words in enumerate(FULL):
+            x, y = 40.0, 170 - 17 * n
+            for word in words.split():
+                colour = "1 0 0 rg" if word in ("Monday", "Kochi") else "0 g"
+                at = f"{x * scale:.4f} {y * scale:.4f}"
+                ops.append(f"BT {colour} /F1 {12 * scale} Tf 1 0 0 1 {at} Tm {show(font, word)}")
+                x += font.advance(word, 12)
+                ops.append(f"{show(font, ' ')} ET")
+                x += font.advance(" ", 12)
+        return " ".join([*ops, "Q"])
+
+    def red(path: Path) -> str:
+        return "".join(g.text for g in glyphs(path) if g.colour == (1, 0, 0) and g.text != " ")
+
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, stream)
+    assert red(source) == "MondayKochi"
+    assert edit(source, out, "workshop", "warehouse by the river") == []
+    assert red(out) == "MondayKochi"
+    assert " ".join(rows(out)) == " ".join(FULL).replace("workshop", "warehouse by the river")
+    ys = [line[0].y for line in lines_of(out)]
+    assert [a - b for a, b in zip(ys, ys[1:], strict=False)] == pytest.approx([17] * (len(ys) - 1))
+
+
+def test_a_line_in_several_pieces_is_not_set_anew(tmp_path: Path, out: Path) -> None:
+    """Without room for a new line the paragraph used to be set anew all the same, in one
+    font and onto the line below. That is only for lines that are one piece of text."""
+
+    def stream(font: EmbeddedFont) -> str:
+        ops = []
+        for n, words in enumerate(
+            [*FULL[:2], "the agent signs for them and sends it home.", "Total"]
+        ):
+            y, wide = 170 - 15 * n, font.advance(words, 12)
+            ops.append(f"BT /F1 12 Tf 1 0 0 1 40 {y} Tm {show(font, words)} ET")
+            ops.append(f"BT /F1 12 Tf 1 0 0 1 {40 + wide:.3f} {y} Tm {show(font, ' ')} ET")
+        return " ".join(ops)
+
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, stream)
+    kinds = edit(source, out, "signs for them", "signs for all of them there and then")
+    assert kinds == ["kerning_compressed"]
+    assert len(rows(out)) == 4
+    unchanged_except(source, out, "signs for them")
 
 
 def test_no_new_line_where_there_is_no_room_for_one(tmp_path: Path, out: Path) -> None:
