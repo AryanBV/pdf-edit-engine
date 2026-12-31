@@ -134,6 +134,27 @@ def place_text(
     )
 
 
+def with_cut_letters(
+    ops: _Ops,
+    page: pikepdf.Page,
+    characters: list[TextCharacter],
+    new_text: str,
+    resolver: FontResolver,
+    width_cache: GlyphWidthCache,
+    resolver_cache: FontResolverCache,
+) -> str:
+    """``new_text`` with the letters that stay of a glyph the match cuts through.
+
+    "of" in "office" ends inside the one glyph many fonts have for "ffi". That
+    glyph can only go as a whole, so its last two letters are written anew.
+    """
+    if not resolver.joins_letters:
+        return new_text
+    edit = _Edit(ops, page, resolver, width_cache, resolver_cache, None)
+    before, behind = edit.cut_letters(characters)
+    return before + new_text + behind
+
+
 def delete_text(
     ops: _Ops,
     page: pikepdf.Page,
@@ -282,11 +303,27 @@ class _Edit:
         return list(found.values())
 
     def _shows(self, show: Show, token: Token, character: str) -> bool:
+        return character in self._letters(show, token)
+
+    def _letters(self, show: Show, token: Token) -> str:
         try:
-            resolver = self._resolver_cache.get_resolver(self._page, show.font)
-            return character in resolver.decode(token.raw)
+            return self._resolver_cache.get_resolver(self._page, show.font).decode(token.raw)
         except KeyError:
-            return False
+            return ""
+
+    def cut_letters(self, characters: list[TextCharacter]) -> tuple[str, str]:
+        """Letters of the first and the last glyph that are not part of the match."""
+        text = self._read()
+        tokens = self._find(text, characters)
+        first, last = tokens[0], tokens[-1]
+        matched = "".join(ch.unicode_char for ch in characters)
+        start = self._letters(text.shows[first.key[0]], first)
+        end = self._letters(text.shows[last.key[0]], last)
+        if first is last:
+            at = max(0, start.find(matched))
+            return start[:at], start[at + len(matched) :]
+        slots = [(ch.operator_index, ch.tj_fragment_index, ch.byte_position) for ch in characters]
+        return start[: len(start) - slots.count(slots[0])], end[slots.count(slots[-1]) :]
 
     def _carry_over(self, text: PageText, matched: list[Token], codes: bytes, limit: float) -> bool:
         """Fit the new text by moving words from line to line; False when that is not it."""
@@ -366,8 +403,7 @@ class _Edit:
         text = self._read()
         matched = self._find(text, characters)
         show = text.shows[matched[0].key[0]]
-        along = math.hypot(show.linear[0], show.linear[1])
-        ux, uy = show.linear[0] / along, show.linear[1] / along
+        ux, uy = show.ahead
         start = matched[0].x * ux + matched[0].y * uy
         old_width = max(t.x * ux + t.y * uy + t.width for t in matched) - start
 
@@ -463,15 +499,13 @@ def _splice(
         raw = codes[n * show.byte_width : (n + 1) * show.byte_width]
         move[token.key] = grown
         length_now, _ = glyph_length(raw, own, page, width_cache)
-        along = math.hypot(own.linear[0], own.linear[1])
-        advance = (length_now * own.linear[0] / along, length_now * own.linear[1] / along)
+        advance = (length_now * own.ahead[0], length_now * own.ahead[1])
         swap[token.key] = (raw, advance)
         grown = (
             grown[0] + advance[0] - token.advance[0],
             grown[1] + advance[1] - token.advance[1],
         )
-    along = math.hypot(show.linear[0], show.linear[1])
-    growth = (grown[0] * show.linear[0] + grown[1] * show.linear[1]) / along
+    growth = grown[0] * show.ahead[0] + grown[1] * show.ahead[1]
     return swap, move, growth
 
 
@@ -531,7 +565,7 @@ class _Line:
 
     def tightness(self, growth: float) -> float:
         """The scale at which the longer line fits: all of it, not just the new words."""
-        natural = self._right - self._left + growth
+        natural = max(EPS, self._right - self._left + growth)
         return max(0.01, (self._right - self._left + self.room()) / natural)
 
     def place(self, growth: float, factor: float) -> Callable[[float], float]:

@@ -32,7 +32,12 @@ from pdf_edit_engine.models import (
     TextMatch,
 )
 from pdf_edit_engine.pagetext import Bundle, expand, text_frame
-from pdf_edit_engine.placement import delete_text, place_text, stays_on_its_line
+from pdf_edit_engine.placement import (
+    delete_text,
+    place_text,
+    stays_on_its_line,
+    with_cut_letters,
+)
 from pdf_edit_engine.widths import GlyphWidthCache
 
 logger = logging.getLogger(__name__)
@@ -473,7 +478,7 @@ def _assert_match_addressable(
             f"Stale TextMatch: bytes at op {op_idx} byte {bp} cannot be "
             f"decoded by the current font ({type(exc).__name__}). Re-run find()."
         ) from exc
-    if decoded != first.unicode_char:
+    if first.unicode_char not in decoded:  # one glyph can show several letters
         raise OperatorError(
             f"Stale TextMatch: op {op_idx} now decodes to "
             f"{decoded!r}, expected {first.unicode_char!r}. The PDF was "
@@ -680,8 +685,13 @@ def _apply_single_replacement(
     match_font_name = match.characters[0].font_name
     resolver = _get_font_resolver(page, match_font_name, resolver_cache)
 
+    # What goes into the page: with the letters of a cut "ffi" that stay.
+    written = with_cut_letters(
+        ops, page, match.characters, new_text, resolver, width_cache, resolver_cache
+    )
+
     # Check encodability
-    can_enc, missing = resolver.can_encode(new_text)
+    can_enc, missing = resolver.can_encode(written)
     font_action: Literal["kept", "extended", "substituted", "failed"] = "kept"
     # INV-C-4: collect metric-equivalent substitution events from
     # extend_subset so the resulting EditResult can surface the
@@ -749,7 +759,7 @@ def _apply_single_replacement(
             # eviction is still required after the objgen re-key (INV-W-1).
             width_cache.evict(page, font_name)
             resolver = _get_font_resolver(page, font_name, resolver_cache)
-            can_enc_after, still_missing = resolver.can_encode(new_text)
+            can_enc_after, still_missing = resolver.can_encode(written)
             if not can_enc_after:
                 return EditResult(
                     success=False,
@@ -846,9 +856,9 @@ def _apply_single_replacement(
             msg = f"Operator index {ref} out of bounds (content stream has {len(ops)} operators)"
             raise OperatorError(msg)
 
-    # B.11: a full deletion is new_text == "". An inline image in or next to the
+    # B.11: a full deletion writes nothing. An inline image in or next to the
     # span is worth an advisory (A1.4 stable slot).
-    is_deletion = new_text == ""
+    is_deletion = written == ""
     inline_image_present = is_deletion and _inline_image_in_span(ops, match.operator_refs)
 
     # B.9 (INV-B-9): collect every source substring that encode() collapsed
@@ -874,7 +884,7 @@ def _apply_single_replacement(
             ops,
             page,
             match.characters,
-            new_text,
+            written,
             resolver,
             width_cache,
             resolver_cache,
@@ -1199,7 +1209,8 @@ def _needs_reflow(
     """
     first = match.characters[0]
     new_width = _calculate_new_width(
-        new_text, page, first.font_name, first.font_size * first.x_scale, resolver, width_cache
+        *(new_text, page, first.font_name, abs(first.font_size * first.x_scale)),
+        *(resolver, width_cache),
     )
     growth = new_width - sum(ch.width for ch in match.characters)
     if not _is_shifting(match, new_text) or growth <= 1.0:

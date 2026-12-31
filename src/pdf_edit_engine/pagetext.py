@@ -40,7 +40,7 @@ ZERO: Vec = (0.0, 0.0)
 _SHOW = frozenset({"Tj", "TJ", "'", '"'})
 _NEXT_LINE_SHOW = frozenset({"'", '"'})
 _MOVES = frozenset({"Tm", "Td", "TD", "T*"})
-_FRAME = _MOVES | {"BT", "cm", "q", "Q"}  # what a text frame depends on
+_FRAME = _MOVES | {"BT", "cm", "q", "Q", "Tf", "Tz"}  # what a text frame depends on
 _PATH = frozenset({"m", "l", "c", "v", "y", "re", "h"})
 _PAINT = frozenset({"S", "s", "f", "F", "f*", "B", "b", "B*", "b*"})
 
@@ -76,10 +76,19 @@ class Instruction:
         """What a show operator shows: strings as bytes, spacing as numbers."""
         if self._pieces is None:
             shown = self.operands[0] if self.name == "TJ" else self.operands[-1:]
-            self._pieces = [
-                bytes(item) if isinstance(item, pikepdf.String) else float(item) for item in shown
-            ]
+            pieces = (_piece(item) for item in shown)
+            self._pieces = [piece for piece in pieces if piece is not None]
         return self._pieces
+
+
+def _piece(item: Any) -> bytes | float | None:
+    """A string or a number of a show operator; ``None`` for what has no business there."""
+    if isinstance(item, pikepdf.String):
+        return bytes(item)
+    try:
+        return float(item)
+    except (TypeError, ValueError):
+        return None
 
 
 def instructions(ops: _Ops) -> _Ops:
@@ -115,15 +124,12 @@ class TextFrame:
         linear: Linear part of the text matrix times the page matrix.
         neutral: Neither matrix changes anything but the starting point of the
             text, so page coordinates can be written into the stream as they are.
+        upright: The text runs left to right on the page.
     """
 
     linear: Linear
     neutral: bool
-
-    @property
-    def upright(self) -> bool:
-        """True when the text runs left to right on the page."""
-        return _is_upright(self.linear)
+    upright: bool
 
 
 def text_frame(ops: _Ops, index: int) -> TextFrame:
@@ -138,7 +144,8 @@ def text_frame(ops: _Ops, index: int) -> TextFrame:
         abs(have - want) < 1e-3
         for have, want in zip((*linear, *tracker.ctm), _NEUTRAL, strict=True)
     )
-    return TextFrame(linear, neutral)
+    ahead = _ahead(linear, tracker.font_size * tracker.horizontal_scaling)
+    return TextFrame(linear, neutral, _is_upright(ahead))
 
 
 def final_matrix(ops: _Ops) -> tuple[float, ...]:
@@ -151,9 +158,18 @@ def final_matrix(ops: _Ops) -> tuple[float, ...]:
     return tracker.ctm
 
 
-def _is_upright(linear: Linear) -> bool:
-    a, b, _, _ = linear
-    return a > 0 and abs(b) <= 1e-3 * a
+def _ahead(linear: Linear, size: float) -> Vec:
+    """The way text runs on the page, as a vector of length 1.
+
+    A negative font size turns it round. Some files write one, together with a
+    matrix that turns the page round as well.
+    """
+    length = math.copysign(math.hypot(linear[0], linear[1]), size)
+    return (linear[0] / length, linear[1] / length)
+
+
+def _is_upright(ahead: Vec) -> bool:
+    return ahead[0] > 0 and abs(ahead[1]) <= 1e-3
 
 
 # ── Reading the page ──────────────────────────────────────────────────
@@ -191,9 +207,19 @@ class Show:
     tokens: list[Token] = field(default_factory=list)
 
     @property
+    def ahead(self) -> Vec:
+        """The way the text runs on the page, as a vector of length 1."""
+        return _ahead(self.linear, self.size * self.scaling)
+
+    @property
     def upright(self) -> bool:
         """True when the text runs left to right on the page."""
-        return _is_upright(self.linear)
+        return _is_upright(self.ahead)
+
+    @property
+    def per_em(self) -> float:
+        """Length on the page of one em along the line; 0 for text without width."""
+        return math.hypot(self.linear[0], self.linear[1]) * abs(self.size * self.scaling)
 
     @property
     def height(self) -> float:
@@ -208,12 +234,11 @@ class Show:
         return (text_units * self.linear[0], text_units * self.linear[1])
 
     def number_for(self, page_units: float, tighter: float) -> Decimal | int:
-        """The TJ number that moves the cursor right by ``page_units``.
+        """The TJ number that moves the cursor ahead by ``page_units``.
 
         ``tighter`` is the extra horizontal scale in force, as a factor.
         """
-        per_unit = math.hypot(self.linear[0], self.linear[1]) * self.size * self.scaling
-        return _number(-page_units * 1000.0 / (per_unit * tighter))
+        return _number(-page_units * 1000.0 / (self.per_em * tighter))
 
 
 @dataclass(slots=True)
@@ -435,7 +460,7 @@ def _read_show(
                     0.0,
                     x + gone * a,
                     y + gone * b,
-                    width * visible,
+                    abs(width * visible),
                     (tx * a, tx * b),
                     font.is_blank(glyph),
                 )
@@ -672,8 +697,7 @@ def _write_show(
         The instructions, or ``None`` when the operator can stay as it is, then
         ``cursor`` and ``line`` once it has run.
     """
-    along = math.hypot(show.linear[0], show.linear[1])
-    ux, uy = show.linear[0] / along, show.linear[1] / along
+    ux, uy = show.ahead
     array = _Array()
     out: list[Any] = []
     changed = False
@@ -694,8 +718,9 @@ def _write_show(
             off = dx * ux + dy * uy
             if abs(off) <= EPS:
                 return False
-            array.number(show.number_for(off, tighter))
-            return True
+            if show.per_em > 1e-6:  # else a number would move nothing
+                array.number(show.number_for(off, tighter))
+                return True
         out.extend(array.take())
         start = (show.line[0] + line[0], show.line[1] + line[1])
         x, y = _solve(show.linear, (to[0] - start[0], to[1] - start[1]))
@@ -887,7 +912,18 @@ def links(page: pikepdf.Page) -> list[Any]:
     annots = page.get("/Annots")
     if annots is None:
         return []
-    return [a for a in annots if a.get("/Subtype") == "/Link" and "/Rect" in a]
+    return [a for a in annots if _is_link(a)]
+
+
+def _is_link(annotation: Any) -> bool:
+    """False for whatever else stands in ``/Annots``, damaged entries included."""
+    if not isinstance(annotation, pikepdf.Dictionary):
+        return False
+    rect = annotation.get("/Rect")
+    try:
+        return annotation.get("/Subtype") == "/Link" and len([float(v) for v in rect]) == 4  # type: ignore[union-attr]
+    except (TypeError, ValueError):
+        return False
 
 
 # ── Lines and columns ─────────────────────────────────────────────────
@@ -967,5 +1003,6 @@ def glyph_length(
         widened = code == 0x20 and show.byte_width == 1
         spacing = show.char_spacing + (show.word_spacing if widened else 0.0)
         total += width * show.size + spacing
-    unit = show.scaling * math.hypot(show.linear[0], show.linear[1])
+    unit = math.hypot(show.linear[0], show.linear[1]) * abs(show.scaling)
+    unit = math.copysign(unit, show.size)
     return total * unit, (total - spacing) * unit

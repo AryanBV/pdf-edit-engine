@@ -965,6 +965,136 @@ def test_a_lone_centred_line_grows_on_both_sides(tmp_path: Path, out: Path) -> N
     assert (left + right) / 2 == pytest.approx(200, abs=TOLERANCE)
 
 
+@pytest.mark.parametrize(("size", "matrix"), [(12, "1 0 0 1"), (-12, "-1 0 0 -1")])
+@pytest.mark.parametrize(("old", "new"), [("30 days", "one week"), ("30", "7"), ("30", "1,200")])
+def test_a_negative_font_size_is_one_way_to_write_a_line(
+    tmp_path: Path, out: Path, size: int, matrix: str, old: str, new: str
+) -> None:
+    source = tmp_path / "in.pdf"
+
+    def stream(font: EmbeddedFont) -> str:
+        words = show(font, "Pay within 30 days of the order.")
+        return f"BT /F1 {size} Tf {matrix} 40 100 Tm {words} ET"
+
+    build_placed_text_pdf(source, stream)
+    edit(source, out, old, new)
+    line = line_of(out, "Pay")
+    assert text(line) == "Pay within 30 days of the order.".replace(old, new)
+    assert_flows(line)
+    assert line[0].x0 == pytest.approx(40, abs=TOLERANCE)
+
+
+# ── Letters drawn as one glyph ────────────────────────────────────────
+
+
+def _joined(path: Path, words: str, joined: str = "ffi") -> None:
+    """``words`` with ``M`` drawn as the one glyph of ``joined``."""
+    plain = path.with_name("plain.pdf")
+
+    def stream(font: EmbeddedFont) -> str:
+        return f"q 0.5 0 0 0.5 0 0 cm BT /F1 24 Tf 80 200 Td {show(font, words)} ET Q"
+
+    font = build_placed_text_pdf(plain, stream)
+    with pikepdf.open(plain) as pdf:
+        type0 = pdf.pages[0]["/Resources"]["/Font"]["/F1"]
+        code = f"<{font.encode('M')}>"
+        letters = "".join(f"{ord(ch):04X}" for ch in joined)
+        table = type0["/ToUnicode"].read_bytes().decode("latin-1")
+        assert f"{code} <004D>" in table
+        table = table.replace(f"{code} <004D>", f"{code} <{letters}>")
+        type0["/ToUnicode"] = pdf.make_stream(table.encode("latin-1"))
+        pdf.save(path)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "after"),
+    [
+        ("of", "at", "The atfice is open."),
+        ("of", "", "The fice is open."),
+        ("The of", "Our of", "Our office is open."),
+        ("ice", "ense", "The offense is open."),
+        ("fi", "f", "The offce is open."),
+        ("office", "shop", "The shop is open."),
+    ],
+)
+def test_letters_joined_in_one_glyph_are_not_lost(
+    tmp_path: Path, out: Path, old: str, new: str, after: str
+) -> None:
+    """The match ends inside the glyph: the rest of its letters stayed away."""
+    source = tmp_path / "in.pdf"
+    _joined(source, "The oMce is open.")
+    edit(source, out, old, new)
+    [line] = lines_of(out)
+    assert text(line) == after
+
+
+def test_a_word_that_starts_with_joined_letters_is_not_stale(tmp_path: Path, out: Path) -> None:
+    source = tmp_path / "in.pdf"
+    _joined(source, "All Mles are here.", "fi")
+    edit(source, out, "files", "papers")
+    [line] = lines_of(out)
+    assert text(line) == "All papers are here."
+
+
+# ── Damaged files ─────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        None,
+        pikepdf.Name("/Oops"),
+        pikepdf.Dictionary({"/Subtype": pikepdf.Name("/Link"), "/Rect": pikepdf.Array([1, 2])}),
+        pikepdf.Dictionary(
+            {
+                "/Subtype": pikepdf.Name("/Link"),
+                "/Rect": pikepdf.Array([0, 0, 9, pikepdf.Name("/x")]),
+            }
+        ),
+    ],
+)
+def test_a_damaged_annotation_does_not_stop_an_edit(
+    tmp_path: Path, out: Path, annotation: object
+) -> None:
+    plain, source = tmp_path / "plain.pdf", tmp_path / "in.pdf"
+    build_placed_text_pdf(plain, _placed([("Pay 30 now", 40.0, 100.0, "left")]))  # type: ignore[arg-type]
+    with pikepdf.open(plain) as pdf:
+        pdf.pages[0]["/Annots"] = pikepdf.Array([annotation])
+        pdf.save(source)
+    edit(source, out, "30", "1200")
+    assert text(line_of(out, "Pay")) == "Pay 1200 now"
+
+
+def test_a_damaged_array_does_not_stop_an_edit(tmp_path: Path, out: Path) -> None:
+    source = tmp_path / "in.pdf"
+
+    def stream(font: EmbeddedFont) -> str:
+        return (
+            f"q 0.5 0 0 0.5 0 0 cm BT /F1 24 Tf 80 200 Td {show(font, 'Pay 30 now')} "
+            f"[/N <{font.encode(' or')}> null -200 <{font.encode(' never')}>] TJ ET Q"
+        )
+
+    build_placed_text_pdf(source, stream)
+    edit(source, out, "30", "1200")
+    assert text(line_of(out, "Pay")) == "Pay 1200 now or never"
+
+
+def test_text_without_width_does_not_stop_an_edit(tmp_path: Path, out: Path) -> None:
+    source = tmp_path / "in.pdf"
+
+    def stream(font: EmbeddedFont) -> str:
+        ops = []
+        for n, words in enumerate(["18,000", "4,000", "250"]):
+            left, y = 300 - font.advance(words, 12), 140 - 20 * n
+            hidden = f"0 Tz {show(font, 'R')} 100 Tz" if n == 1 else ""
+            ops.append(f"BT /F1 12 Tf 1 0 0 1 {left:.3f} {y} Tm {hidden} {show(font, words)} ET")
+        return " ".join(ops)
+
+    build_placed_text_pdf(source, stream)
+    edit(source, out, "4,000", "1,004,000")
+    assert span(line_of(out, "1,004,000"), "1,004,000")[1] == pytest.approx(300, abs=TOLERANCE)
+
+
 # ── Files from Word ───────────────────────────────────────────────────
 
 
@@ -1052,6 +1182,16 @@ def test_word_a_new_sign_does_not_take_the_code_of_another(tmp_path: Path, out: 
     assert "The price does not change." in drawn(out)
     assert text(line_of(out, "arrive")).strip() == expected
     assert text(line_of(out, "price")).strip() == "The price does not change."
+
+
+def test_word_a_font_that_is_not_in_the_file_is_read_too(tmp_path: Path) -> None:
+    plain, source = tmp_path / "plain.pdf", tmp_path / "in.pdf"
+    _word_page(plain, [("Acme", 40.0, 160.0, "left")])
+    with pikepdf.open(plain) as pdf:
+        type0 = pdf.pages[0]["/Resources"]["/Font"]["/F1"]
+        del type0["/DescendantFonts"][0]["/FontDescriptor"]["/FontFile2"]
+        pdf.save(source)
+    assert len(find(str(source), "Acme")) == 1
 
 
 def test_a_no_break_space_leaves_the_other_spaces_alone(tmp_path: Path, out: Path) -> None:
