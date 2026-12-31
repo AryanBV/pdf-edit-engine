@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.1] — 2026-12-31
 
 New words land where a person would put them, and the right word is changed. In
 files printed by Chrome they used to come out squeezed to about 77 percent, even
