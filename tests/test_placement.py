@@ -712,7 +712,355 @@ def test_an_edited_chrome_page_is_the_page_chrome_would_have_printed(tmp_path: P
             assert (mine.x0, mine.y) == pytest.approx((chromes.x0, chromes.y), abs=0.51)
 
 
+# ── What is a paragraph, and what is not ──────────────────────────────
+
+LISTS = {
+    "plain": [
+        "Led the design of the new billing system for all of us",
+        "Built a search service that answers in twenty milliseconds",
+        "Every parcel carries a label with the name of the buyer",
+    ],
+    "numbered": [
+        "1. led the design of the new billing system for all",
+        "2. built a search service that answers in 20 ms now",
+        "3. wrote the guide that new people read on day one",
+    ],
+    "dashes": [
+        "- led the design of the new billing system for all",
+        "- built a search service that answers in 20 ms now",
+        "- wrote the guide that new people read on day one",
+    ],
+}
+
+
+def _stacked(lines: list[str], *more: tuple[str, float, float, str]) -> object:
+    return _placed([(t, 40.0, 170.0 - 15 * n, "left") for n, t in enumerate(lines)] + [*more])
+
+
+@pytest.mark.parametrize("kind", list(LISTS))
+def test_the_points_of_a_list_do_not_run_together(tmp_path: Path, out: Path, kind: str) -> None:
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, _stacked(LISTS[kind]), size=(420, 200))  # type: ignore[arg-type]
+    edit(source, out, "billing", "billing and payment")
+    assert rows(out) == [w.replace("billing", "billing and payment") for w in LISTS[kind]]
+    unchanged_except(source, out, "billing")
+
+
+@pytest.mark.parametrize("marker", ["dot", "drawn"])
+def test_a_marker_beside_the_line_starts_a_new_point(
+    tmp_path: Path, out: Path, marker: str
+) -> None:
+    lines = [words[3:] for words in LISTS["numbered"]]
+
+    def stream(font: EmbeddedFont) -> str:
+        ops = [_placed([(t, 40.0, 170.0 - 15 * n, "left") for n, t in enumerate(lines)])(font)]  # type: ignore[operator]
+        for n in range(3):
+            y = 170 - 15 * n
+            dot = f"BT /F1 12 Tf 1 0 0 1 24 {y} Tm {show(font, '.')} ET"
+            ops.append(dot if marker == "dot" else f"25 {y + 3} 4 4 re f")
+        return " ".join(ops)
+
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, stream, size=(380, 200))
+    edit(source, out, "billing", "billing and payment")
+    unchanged_except(source, out, "billing")
+
+
+ARTICLES = [
+    ("porcelain cup with a lid, blue, box of six", "12", "480"),
+    ("porcelain plate, large and white, box of ten", "7", "350"),
+    ("porcelain bowl, small and green, box of four", "9", "99"),
+]
+
+
+def _invoice(articles: list[tuple[str, str, str]]) -> object:
+    items = []
+    for n, (name, pieces, price) in enumerate(articles):
+        items.append((name, 40.0, 170.0 - 21 * n, "left"))
+        if pieces:
+            items += [(pieces, 350.0, 170.0 - 21 * n, "right")]
+            items += [(price, 400.0, 170.0 - 21 * n, "right")]
+    return _placed(items)
+
+
+@pytest.mark.parametrize("new", ["tea cup", "large breakfast cup"])
+def test_the_articles_of_an_invoice_do_not_run_together(
+    tmp_path: Path, out: Path, new: str
+) -> None:
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, _invoice(ARTICLES), size=(440, 200))  # type: ignore[arg-type]
+    edit(source, out, "cup", new)
+    unchanged_except(source, out, "cup")
+    line = line_of(out, new)
+    assert text(line) == ARTICLES[0][0].replace("cup", new) + "12480"
+    assert [g.x1 for g in line if g.text in "20"][-2:] == pytest.approx([350, 400], abs=60)
+    assert span(line, "480")[1] == pytest.approx(400, abs=TOLERANCE)
+
+
+def test_a_name_that_runs_over_two_lines_of_its_cell_does(tmp_path: Path, out: Path) -> None:
+    """The second line of the cell has nothing beside it, so it belongs to the first."""
+    source = tmp_path / "in.pdf"
+    articles = [ARTICLES[0], ("and straw to keep it safe", "", ""), *ARTICLES[1:]]
+    build_placed_text_pdf(source, _invoice(articles), size=(440, 200))  # type: ignore[arg-type]
+    edit(source, out, "cup", "breakfast cup")
+    after = [text(line) for line in lines_of(out)]
+    assert "".join(after[:2]).replace("12480", " ").replace("  ", " ") == (
+        "porcelain breakfast cup with a lid, blue, box of six and straw to keep it safe"
+    )
+    assert after[2:] == [text(line) for line in lines_of(source)][2:]
+
+
+LEFT = [
+    "The boxes leave the workshop",
+    "on Monday and reach the port",
+    "two days later, where the",
+    "agent signs for them.",
+]
+RIGHT = [
+    "Every parcel carries a label",
+    "with the name of the buyer",
+    "and its weight, so nobody",
+    "opens it on the way.",
+]
+
+
+def test_two_columns_of_text_wrap_each_in_its_own(tmp_path: Path, out: Path) -> None:
+    source = tmp_path / "in.pdf"
+    items = [(t, 40.0, 170.0 - 15 * n, "left") for n, t in enumerate(LEFT)]
+    items += [(t, 250.0, 170.0 - 15 * n, "left") for n, t in enumerate(RIGHT)]
+    build_placed_text_pdf(source, _placed(items), size=(480, 200))  # type: ignore[arg-type]
+    assert edit(source, out, "Monday", "Monday morning") == []
+    left = [[g for g in line if g.x0 < 249] for line in lines_of(out)]
+    right = [[g for g in line if g.x0 > 249] for line in lines_of(out)]
+    assert [text(line) for line in right if line] == RIGHT
+    assert max(line[-1].x1 for line in left) < 240
+    flowed = "".join(text(line) for line in left).replace(" ", "")
+    assert flowed == "".join(LEFT).replace("Monday", "Monday morning").replace(" ", "")
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "edges"),
+    [
+        ("Payment 104", "Payment 105", {"Payment": 40.0, "105": 380.0}),
+        ("Payment 104", "Payments 104", {"Payments": 40.0, "104": 380.0}),
+        ("Payment 104", "Money 1040", {"Money": 40.0, "1040": 380.0}),
+    ],
+)
+def test_a_match_across_columns_leaves_each_word_in_its_column(
+    tmp_path: Path, out: Path, old: str, new: str, edges: dict[str, float]
+) -> None:
+    source = tmp_path / "in.pdf"
+    contents = [("Payment", "104"), ("Delivery", "87"), ("Terms", "9")]
+    items = [(t, 40.0, 160.0 - 20 * n, "left") for n, (t, _) in enumerate(contents)]
+    items += [(p, 380.0, 160.0 - 20 * n, "right") for n, (_, p) in enumerate(contents)]
+    build_placed_text_pdf(source, _placed(items), size=(420, 200))  # type: ignore[arg-type]
+    edit(source, out, old, new)
+    first, second = new.split()
+    line = line_of(out, first)
+    assert text(line) == first + second
+    assert span(line, first)[0] == pytest.approx(edges[first], abs=TOLERANCE)
+    assert span(line, second)[1] == pytest.approx(edges[second], abs=TOLERANCE)
+    assert_natural(source, out, first)
+    unchanged_except(source, out, "Payment")
+
+
+def test_words_for_two_columns_are_not_guessed(tmp_path: Path, out: Path) -> None:
+    source = tmp_path / "in.pdf"
+    items = [("Payment", 40.0, 160.0, "left"), ("104", 380.0, 160.0, "right")]
+    build_placed_text_pdf(source, _placed(items), size=(420, 200))  # type: ignore[arg-type]
+    for new in ("Settled", "Money for all of the parts"):
+        result = replace(str(source), find(str(source), "Payment 104")[0], new, str(out))
+        assert not result.success
+        assert "column" in result.warnings[0]
+        assert not out.exists()
+
+
+def test_words_without_space_glyphs_make_way_for_one_word(tmp_path: Path, out: Path) -> None:
+    """The space in "Monday and" is only a distance. It stayed, inside the new word."""
+
+    def stream(font: EmbeddedFont) -> str:
+        ops, x = [], 40.0
+        for word in ["The", "boxes", "leave", "on", "Monday", "and", "reach", "us"]:
+            ops.append(f"BT /F1 24 Tf 1 0 0 1 {2 * x:.3f} 200 Tm {show(font, word)} ET")
+            x += font.advance(word + " ", 12)
+        return f"q 0.5 0 0 0.5 0 0 cm {' '.join(ops)} Q"
+
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, stream)
+    edit(source, out, "Monday and", "Wednesday")
+    assert rows(out) == ["The boxes leave on Wednesday reach us"]
+
+
+TIGHT = [
+    ("1001", "Tea cups", "Kochi", "7"),
+    ("1002", "Plates", "Pune", "12"),
+    ("1003", "Bowls", "Agra", "9"),
+]
+
+
+@pytest.mark.parametrize("align", ["left", "right"])
+def test_narrow_gaps_between_columns_are_gaps(tmp_path: Path, out: Path, align: str) -> None:
+    """A table without padding (plain HTML) has its columns 3 points apart."""
+    source = tmp_path / "in.pdf"
+
+    def stream(font: EmbeddedFont) -> str:
+        items, x = [], 40.0
+        for column in zip(*TIGHT, strict=True):
+            wide = max(font.advance(cell, 12) for cell in column)
+            edge = x if align == "left" else x + wide
+            items += [(cell, edge, 160.0 - 16 * n, align) for n, cell in enumerate(column)]
+            x += wide + 3
+        return _placed(items)(font)  # type: ignore[operator]
+
+    build_placed_text_pdf(source, stream)
+    for old, new in (("1002", "15"), ("Plates", "Mugs"), ("Pune", "Goa")):
+        edit(source, out, old, new)
+        before, after = line_of(source, old), line_of(out, new)
+        assert text(after) == text(before).replace(old, new)
+        for cell in TIGHT[1]:
+            if cell != old:
+                assert span(after, cell) == pytest.approx(span(before, cell), abs=TOLERANCE)
+
+
+# ── Things in the way ─────────────────────────────────────────────────
+
+LETTER_TO_US = [
+    "The boxes leave the workshop on Monday and reach",
+    "the port of Kochi two days later, where our agent",
+    "signs for them and loads them on the ship to go on.",
+]
+
+
+def _stamp(pdf: pikepdf.Pdf, kind: str) -> None:
+    """Something with text of its own right below the letter."""
+    form = pdf.make_stream(b"0.2 0.4 0.9 rg 0 0 340 14 re f")
+    form["/Type"], form["/Subtype"] = pikepdf.Name("/XObject"), pikepdf.Name("/Form")
+    form["/BBox"] = pikepdf.Array([0, -5, 340, 20])  # reaches into the last line, too
+    page = pdf.pages[0]
+    if kind == "form":
+        page["/Resources"]["/XObject"] = pikepdf.Dictionary({"/X1": form})
+        page.contents_add(b"q 1 0 0 1 40 120 cm /X1 Do Q")
+        return
+    note = pikepdf.Dictionary(
+        {
+            "/Type": pikepdf.Name("/Annot"),
+            "/Subtype": pikepdf.Name(f"/{kind}"),
+            "/Rect": pikepdf.Array([40, 115, 380, 140]),
+            "/AP": pikepdf.Dictionary({"/N": form}),
+            "/F": 4,
+        }
+    )
+    page["/Annots"] = pikepdf.Array([pdf.make_indirect(note)])
+
+
+@pytest.mark.parametrize("kind", ["form", "Stamp", "Widget", "FreeText"])
+def test_no_new_line_under_a_stamp(tmp_path: Path, out: Path, kind: str) -> None:
+    plain, source = tmp_path / "plain.pdf", tmp_path / "in.pdf"
+    build_placed_text_pdf(plain, _stacked(LETTER_TO_US))  # type: ignore[arg-type]
+    assert edit(plain, out, "Monday", "Monday morning after breakfast") == []
+    assert len(rows(out)) == 4  # where nothing stands in the way
+    with pikepdf.open(plain) as pdf:
+        _stamp(pdf, kind)
+        pdf.save(source)
+    assert "kerning_compressed" in edit(source, out, "Monday", "Monday morning after breakfast")
+    assert len(rows(out)) == 3
+
+
+@pytest.mark.parametrize("new", ["two trays", "many more trays", "trays for the whole house"])
+def test_a_longer_text_keeps_away_from_the_next_column(tmp_path: Path, out: Path, new: str) -> None:
+    """Closer than a space to "12", and the two read as one: "a box of two trays 12"."""
+    source = tmp_path / "in.pdf"
+    items = [("Cups in a box of trays", 40.0, 160.0, "left"), ("12", 240.0, 160.0, "left")]
+    build_placed_text_pdf(source, _placed(items))  # type: ignore[arg-type]
+    edit(source, out, "trays", new)
+    line = line_of(out, "Cups")
+    assert line[-2].x0 == pytest.approx(240, abs=TOLERANCE)
+    assert line[-2].x0 - line[-3].x1 > 0.8 * 12
+    # And an edit of that text again finds the two apart.
+    again = out.with_name("again.pdf")
+    edit(out, again, "Cups", "Mugs")
+    assert line_of(again, "Mugs")[-2].x0 == pytest.approx(240, abs=TOLERANCE)
+
+
+def test_a_word_split_by_a_hyphen_is_not_joined_with_it(tmp_path: Path, out: Path) -> None:
+    source = tmp_path / "in.pdf"
+    lines = [
+        "The buyer offers another date and the communi-",
+        "cation goes on until both of them agree on it.",
+    ]
+    build_placed_text_pdf(source, _stacked(lines), size=(420, 200))  # type: ignore[arg-type]
+    edit(source, out, "offers", "gladly and quickly offers")
+    assert not any("communi-cation" in row or "communi- cation" in row for row in rows(out))
+
+
+@pytest.mark.parametrize("kind", ["Highlight", "Underline", "StrikeOut", "Squiggly", "Link"])
+def test_a_mark_on_a_word_moves_with_it(tmp_path: Path, out: Path, kind: str) -> None:
+    plain, source = tmp_path / "plain.pdf", tmp_path / "in.pdf"
+    build_placed_text_pdf(
+        plain, _placed([("Pay within 30 days of the order.", 40.0, 100.0, "left")])
+    )  # type: ignore[arg-type]
+    left, right = span(line_of(plain, "order"), "order")
+    with pikepdf.open(plain) as pdf:
+        mark = pikepdf.Dictionary(
+            {
+                "/Type": pikepdf.Name("/Annot"),
+                "/Subtype": pikepdf.Name(f"/{kind}"),
+                "/Rect": pikepdf.Array([left, 97, right, 110]),
+                "/QuadPoints": pikepdf.Array([left, 110, right, 110, left, 97, right, 97]),
+            }
+        )
+        pdf.pages[0]["/Annots"] = pikepdf.Array([pdf.make_indirect(mark)])
+        pdf.save(source)
+    edit(source, out, "30", "thirty or forty")
+    now = span(line_of(out, "order"), "order")
+    with pikepdf.open(out) as pdf:
+        mark = pdf.pages[0]["/Annots"][0]
+        rect = [float(v) for v in mark["/Rect"]]
+        quad = [float(v) for v in mark["/QuadPoints"]]
+    assert (rect[0], rect[2]) == pytest.approx(now, abs=TOLERANCE)
+    assert (quad[0], quad[2]) == pytest.approx(now, abs=TOLERANCE)
+
+
 # ── Alignment ─────────────────────────────────────────────────────────
+
+
+def test_a_justified_column_with_indents_is_not_aligned_on_the_right(
+    tmp_path: Path, out: Path
+) -> None:
+    """All its lines share the right edge, and the first ones start further in."""
+    paragraphs = [
+        [
+            "The boxes leave the workshop on",
+            "Monday morning and then they reach",
+            "the port of Kochi two days later,",
+            "where our own agent signs for them",
+        ],
+        [
+            "Every parcel carries a label with",
+            "the name of the buyer and also its",
+            "weight in kilograms, so that really",
+            "nobody has to open them any more",
+        ],
+    ]
+
+    def stream(font: EmbeddedFont) -> str:
+        ops, y = [], 180.0
+        for paragraph in paragraphs:
+            for n, line in enumerate(paragraph):
+                words, x = line.split(), 52.0 if n == 0 else 40.0
+                free = 270 - x - sum(font.advance(w, 12) for w in words)
+                for word in words:
+                    ops.append(f"BT /F1 24 Tf 1 0 0 1 {2 * x:.3f} {2 * y} Tm {show(font, word)} ET")
+                    x += font.advance(word, 12) + free / (len(words) - 1)
+                y -= 15
+        return f"q 0.5 0 0 0.5 0 0 cm {' '.join(ops)} Q"
+
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, stream, size=(480, 200))
+    edit(source, out, "nobody", "none")
+    assert line_of(out, "none")[0].x0 == pytest.approx(40, abs=TOLERANCE)
+    edit(source, out, "Every parcel", "Every box")
+    assert line_of(out, "Every")[0].x0 == pytest.approx(52, abs=TOLERANCE)
 
 
 def _placed(items: list[tuple[str, float, float, str]]) -> object:

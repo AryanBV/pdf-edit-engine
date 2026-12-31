@@ -35,6 +35,7 @@ from pdf_edit_engine.pagetext import Bundle, expand, text_frame
 from pdf_edit_engine.placement import (
     delete_text,
     place_text,
+    share_among_columns,
     stays_on_its_line,
     with_cut_letters,
 )
@@ -689,6 +690,15 @@ def _apply_single_replacement(
     written = with_cut_letters(
         ops, page, match.characters, new_text, resolver, width_cache, resolver_cache
     )
+
+    if share_among_columns(match.characters, written) is None:
+        return EditResult(
+            success=False,
+            original_text=match.matched_text,
+            new_text=new_text,
+            font_action="kept",
+            warnings=["Skipped: the match runs over several columns; replace the text in each"],
+        ), resolver
 
     # Check encodability
     can_enc, missing = resolver.can_encode(written)
