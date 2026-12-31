@@ -212,29 +212,28 @@ class Show:
     clip_bottom: float
     leading: float = 0.0  # line distance the file states, on the page; 0 for none
     tokens: list[Token] = field(default_factory=list)
+    # Asked for every glyph of the page after every edit, so worked out once.
+    ahead: Vec = field(init=False)  # the way the text runs on the page, length 1
+    upright: bool = field(init=False)  # it runs left to right on the page
+    height: float = field(init=False)  # one em across the line
+    _glyphs: list[Token] | None = field(init=False, default=None)
 
-    @property
-    def ahead(self) -> Vec:
-        """The way the text runs on the page, as a vector of length 1."""
-        return _ahead(self.linear, self.size * self.scaling)
-
-    @property
-    def upright(self) -> bool:
-        """True when the text runs left to right on the page."""
-        return _is_upright(self.ahead)
+    def __post_init__(self) -> None:
+        a, b, c, d = self.linear
+        self.ahead = _ahead(self.linear, self.size * self.scaling)
+        self.upright = _is_upright(self.ahead)
+        self.height = abs(self.size) * abs(a * d - b * c) / math.hypot(a, b)
 
     @property
     def per_em(self) -> float:
         """Length on the page of one em along the line; 0 for text without width."""
         return math.hypot(self.linear[0], self.linear[1]) * abs(self.size * self.scaling)
 
-    @property
-    def height(self) -> float:
-        a, b, c, d = self.linear
-        return abs(self.size) * abs(a * d - b * c) / math.hypot(a, b)
-
-    def glyphs(self) -> Iterator[Token]:
-        return (t for t in self.tokens if t.raw)
+    def glyphs(self) -> list[Token]:
+        """The tokens that show something, once all have been read."""
+        if self._glyphs is None:
+            self._glyphs = [t for t in self.tokens if t.raw]
+        return self._glyphs
 
     def along(self, text_units: float) -> Vec:
         """A distance along the line in text space, as a vector on the page."""
@@ -271,7 +270,6 @@ class PageText:
     drawn: list[Drawn]
     _rows: dict[float, list[Row]] = field(default_factory=dict)
     _columns: dict[float, list[list[Row]]] = field(default_factory=dict)
-    _places: dict[float, dict[Key, tuple[int, int]]] = field(default_factory=dict)
 
     def rows(self, em: float) -> list[Row]:
         """All upright text of the page as lines, top to bottom (:func:`_rows_of`)."""
@@ -285,16 +283,15 @@ class PageText:
             self._columns[em] = _columns_of(self.rows(em), em)
         return self._columns[em]
 
-    def columns_at(self, key: Key, em: float) -> tuple[int, int]:
-        """Row and column the glyph ``key`` stands in."""
-        if em not in self._places:
-            self._places[em] = {
-                token.key: (n, k)
-                for n, row in enumerate(self.columns(em))
-                for k, column in enumerate(row)
-                for token, _ in column.cells
-            }
-        return self._places[em][key]
+    def columns_at(self, glyph: Token, em: float) -> tuple[int, int]:
+        """Row and column the glyph stands in."""
+        return next(
+            (n, k)
+            for n, row in enumerate(self.columns(em))
+            if abs(row[0].y - glyph.y) <= em
+            for k, column in enumerate(row)
+            if any(token.key == glyph.key for token, _ in column.cells)
+        )
 
 
 def _op(inst: Any) -> str:
