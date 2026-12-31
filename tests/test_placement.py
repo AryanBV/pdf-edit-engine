@@ -1337,6 +1337,28 @@ def test_a_heading_right_above_says_nothing_about_the_column(tmp_path: Path, out
     assert rows(out)[0] == lines[0][0]
 
 
+def test_a_single_word_at_the_edge_is_no_column_to_stack_words_in(
+    tmp_path: Path, out: Path
+) -> None:
+    """The spaces of this justified line are as wide as the gap between two columns."""
+
+    def stream(font: EmbeddedFont) -> str:
+        ops, words = [], ["while", "the", "port", "office", "waits", "at", "Kochi"]
+        gap = (300 - sum(font.advance(w, 12) for w in words)) / (len(words) - 1)
+        x = 40.0
+        for word in words:
+            ops.append(f"BT /F1 24 Tf 1 0 0 1 {2 * x:.3f} 340 Tm {show(font, word)} ET")
+            x += font.advance(word, 12) + gap
+        assert gap > 0.8 * 12
+        return f"q 0.5 0 0 0.5 0 0 cm {' '.join(ops)} Q"
+
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, stream, size=(380, 200))
+    kinds = edit(source, out, "Kochi", "Pune with two of us")
+    assert len(rows(out)) == 1
+    assert "kerning_compressed" in kinds
+
+
 def test_a_line_that_was_ended_on_purpose_ends_the_paragraph(tmp_path: Path, out: Path) -> None:
     """There was room for "and" behind "port", so the writer wanted a new line there."""
     source = tmp_path / "in.pdf"

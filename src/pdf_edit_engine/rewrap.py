@@ -215,6 +215,8 @@ class _Rewrap:
         if not crossed and self._on_one_row(matched, rows):
             return None  # it all fits where it is
         used = max(row for _, _, row in placed) + 1
+        if used > len(rows) and self._limit - rows[0].left < _CELL * self._em:
+            return None  # words stacked in a narrow gap are no paragraph
         lines = [row.y for row in rows[:used]]
         while len(lines) < used:
             lines.append(lines[-1] - leading)
