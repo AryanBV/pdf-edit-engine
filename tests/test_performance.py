@@ -107,7 +107,7 @@ class TestPerformance:
         assert elapsed < 60.0, f"50 batch replacements took {elapsed:.1f}s (limit: 60s)"
         print(f"\n  batch 50 edits: {elapsed:.1f}s, {successful}/50 successful")
 
-    @pytest.mark.parametrize("shape", ["pieces", "rules"])
+    @pytest.mark.parametrize("shape", ["pieces", "rules", "pictures"])
     def test_a_small_file_does_not_keep_an_edit_busy(self, shape: str) -> None:
         """Compressed, these pages are about a kilobyte. Each took most of a minute."""
         shown = ["BT /F1 12 Tf 72 700 Td (Hello brave world today) Tj ET"]
@@ -118,8 +118,10 @@ class TestPerformance:
                 f"BT /F1 12 Tf {72 + 0.37 * n:.2f} {686 - 7 * n} Td [{row}] TJ ET"
                 for n in range(10)
             ]
-        else:
+        elif shape == "rules":
             shown += ["72 698 100 1 re f"] * 20000
+        else:
+            shown += ["q 100 0 0 1 72 698 cm", *["/None Do"] * 20000, "Q"]
         source = str(self.tmp_path / f"{shape}.pdf")
         with pikepdf.new() as pdf:
             pdf.add_blank_page(page_size=(612, 792))
