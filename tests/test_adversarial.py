@@ -18,8 +18,11 @@ from pdf_edit_engine import (
     batch_replace,
     find,
     get_text,
+    placement,
     replace,
+    replace_all,
 )
+from pdf_edit_engine.widths import parse_cid_widths, parse_simple_widths
 
 CORPUS_DIR = Path(__file__).parent / "corpus"
 SIMPLE_PDF = str(CORPUS_DIR / "reportlab_simple.pdf")
@@ -345,3 +348,157 @@ class TestAdversarialReplacement:
             assert len(out_pdf.pages) >= 1
         out_text = get_text(output)
         assert "X Document" in out_text
+
+
+# ── Damage on the page of the edit ────────────────────────────────────
+
+LINE = "BT /F1 12 Tf 72 700 Td (Hello brave world today) Tj ET "
+HUGE = "1" + "0" * 400 + ".0"  # more than a float can hold
+LARGE = "1" + "0" * 200 + ".0"  # a float, but its square is not
+
+
+def _damaged(tmp_path: Path, stream: str, **entries: str) -> str:
+    """A page that shows ``stream``; ``entries`` are put into it as they are."""
+    path = _make_with_font(tmp_path, stream.encode("latin-1"), "damaged.pdf")
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        for name, value in entries.items():
+            pdf.pages[0].obj[f"/{name}"] = pikepdf.Object.parse(value.encode("latin-1"))
+        pdf.save(path)
+    return path
+
+
+def _link(more: str) -> str:
+    return f"[<< /Type /Annot /Subtype /Link /Rect [70 698 200 712] {more} >>]"
+
+
+class TestDamagedPages:
+    """What is broken elsewhere on a page does not stop an edit, and never crashes it."""
+
+    @pytest.mark.parametrize("new", ["courageous", "BRAVE"])
+    @pytest.mark.parametrize(
+        ("more", "entries"),
+        [
+            pytest.param("", {}, id="healthy"),
+            pytest.param("", {"CropBox": "[0 0]"}, id="crop box of two numbers"),
+            pytest.param("", {"CropBox": "5"}, id="crop box is a number"),
+            pytest.param("", {"CropBox": "[/A /B /C /D]"}, id="crop box of names"),
+            pytest.param("", {"Annots": _link("/QuadPoints 5")}, id="quads are a number"),
+            pytest.param("", {"Annots": _link("/QuadPoints [/A /B]")}, id="quads are names"),
+            pytest.param("", {"Annots": f"[<< /Rect [70 698 {HUGE} 712] >>]"}, id="endless link"),
+            pytest.param("q 1 0 0 0 0 700 cm 72 0 m 200 0 l S Q", {}, id="matrix without height"),
+            pytest.param('BT /F1 12 Tf 72 600 Td (x) " ET', {}, id="quote with one operand"),
+            pytest.param(f"72 698 {HUGE} 1 re f", {}, id="endless rule under the line"),
+            pytest.param(f"BT /F1 12 Tf {HUGE} 700 Td (x) Tj ET", {}, id="text out of reach"),
+            pytest.param(f"BT /F1 12 Tf {HUGE} Tc 300 700 Td (xy) Tj ET", {}, id="endless gap"),
+            pytest.param(f'BT /F1 12 Tf 300 700 Td {HUGE} 0 (x) " ET', {}, id="endless space"),
+        ],
+    )
+    def test_the_line_is_edited_all_the_same(
+        self, tmp_path: Path, more: str, entries: dict[str, str], new: str
+    ) -> None:
+        source = _damaged(tmp_path, LINE + more, **entries)
+        out = str(tmp_path / "out.pdf")
+        assert replace(source, find(source, "brave")[0], new, out).success
+        with pikepdf.open(source) as before, pikepdf.open(out) as after:
+            was, now = (p.pages[0].Contents.read_bytes().split() for p in (before, after))
+        assert now == [new.encode() if word == b"brave" else word for word in was]
+
+    @pytest.mark.parametrize("new", ["courageous", "BRAVE", ""])
+    @pytest.mark.parametrize(
+        "stream",
+        [
+            pytest.param(LINE.replace("72 700 Td", f"1 0 0 1 {HUGE} 700 Tm"), id="x"),
+            pytest.param(LINE.replace("72 700 Td", f"1 0 0 1 72 {HUGE} Tm"), id="y"),
+            pytest.param(LINE.replace("12 Tf", f"{HUGE} Tf"), id="font size"),
+            pytest.param(
+                LINE.replace("(Hello brave world today) Tj", f"[(Hello ) {HUGE} (brave)] TJ"),
+                id="spacing in front of the word",
+            ),
+            pytest.param(
+                f"q {LARGE} 0 0 {LARGE} 0 0 cm " + LINE.replace("12 Tf", f"{LARGE} Tf"),
+                id="numbers too large to multiply",
+            ),
+        ],
+    )
+    def test_text_that_stands_nowhere_is_refused(
+        self, tmp_path: Path, stream: str, new: str
+    ) -> None:
+        source = _damaged(tmp_path, stream)
+        with pytest.raises(PDFEditError):
+            replace(source, find(source, "brave")[0], new, str(tmp_path / "out.pdf"))
+
+    @pytest.mark.parametrize("new", ["courageous", "BRAVE", ""])
+    def test_a_line_that_leads_nowhere_stays_as_it_is(self, tmp_path: Path, new: str) -> None:
+        """What stands behind the word moves, unless its place is no place."""
+        source = _damaged(
+            tmp_path, f"BT /F1 12 Tf 72 700 Td (a brave) Tj 40 0 Td (day) Tj 0 {HUGE} Td (x) Tj ET"
+        )
+        out = str(tmp_path / "out.pdf")
+        assert replace_all(source, "brave", new, out)[0].success
+        with pikepdf.open(out) as pdf:
+            assert f"0 {HUGE} Td".encode() in pdf.pages[0].Contents.read_bytes()
+
+    @pytest.mark.parametrize("new", ["courageous", ""])
+    def test_text_pressed_to_nothing_is_refused(self, tmp_path: Path, new: str) -> None:
+        source = _damaged(tmp_path, "0 0 0 0 0 0 cm " + LINE.replace("12 Tf", f"{HUGE} Tf"))
+        results = replace_all(source, "brave", new, str(tmp_path / "out.pdf"))
+        assert [r.success for r in results] == [False]
+
+    def test_a_failed_edit_leaves_nothing_behind(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A match on two lines is written line by line, so half of it can fail."""
+        source = _damaged(
+            tmp_path,
+            "BT /F1 12 Tf 72 700 Td (this is the brave) Tj 0 -14 Td (world of today) Tj "
+            "0 -26 Td (and more of the brave) Tj 0 -14 Td (world and its end) Tj ET",
+            Annots="[<< /Type /Annot /Subtype /Link /Rect [72 643 101 657] >>]",
+        )
+        whole = placement._Edit.on_one_line
+
+        def fail_at_the_line_end(
+            self: placement._Edit, characters: list[object], *rest: object, **more: object
+        ) -> object:
+            if characters[0].page_y == pytest.approx(660):  # type: ignore[attr-defined]
+                raise OperatorError("this half fails")
+            return whole(self, characters, *rest, **more)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(placement._Edit, "on_one_line", fail_at_the_line_end)
+        out = str(tmp_path / "out.pdf")
+        results = replace_all(source, "brave\nworld", "courageous continent", out, reflow=False)
+        assert [r.success for r in results] == [True, False]
+        shown = get_text(out)
+        assert "this is the courageous\ncontinent of today" in shown
+        assert "and more of the brave\nworld and its end" in shown
+        with pikepdf.open(out) as pdf:
+            place = [float(v) for v in pdf.pages[0].obj["/Annots"][0]["/Rect"]]
+        assert place == [72, 643, 101, 657]
+
+    def test_new_letters_are_seen_where_the_old_ones_had_no_width(self, tmp_path: Path) -> None:
+        """Rotated text is fitted into the room of the old word, unless that had none."""
+        source = _damaged(tmp_path, LINE.replace("72 700 Td", "0 1 -1 0 72 400 Tm"))
+        with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+            font = pdf.pages[0].obj["/Resources"]["/Font"]["/F1"]
+            listed = [0 if chr(code) in "brave" else 500 for code in range(32, 127)]
+            font["/FirstChar"], font["/LastChar"] = 32, 126
+            font["/Widths"] = pikepdf.Array(listed)
+            pdf.save(source)
+        out = str(tmp_path / "out.pdf")
+        assert replace(source, find(source, "brave")[0], "BOLD", out, reflow=False).success
+        with pikepdf.open(out) as pdf:
+            stream = pikepdf.parse_content_stream(pdf.pages[0])
+            scales = [float(i.operands[0]) for i in stream if str(i.operator) == "Tz"]
+        assert all(scale == 100 for scale in scales)
+
+    @pytest.mark.parametrize("value", ["/X", "[1]", HUGE])
+    def test_a_default_width_that_is_none_counts_as_missing(self, value: str) -> None:
+        cid_font = pikepdf.Object.parse(f"<< /DW {value} /W [1 [300]] >>".encode())
+        assert parse_cid_widths(cid_font).width_of(2) == 1000
+        simple = f"<< /Widths [300] /FirstChar 32 /FontDescriptor << /MissingWidth {value} >> >>"
+        assert parse_simple_widths(pikepdf.Object.parse(simple.encode())).width_of(2) == 600
+
+    def test_a_range_of_widths_ends_with_the_last_code_there_is(self) -> None:
+        """Twenty million entries would take more than a gigabyte."""
+        widths = parse_cid_widths(pikepdf.Object.parse(b"<< /W [0 20000000 500] >>"))
+        assert len(widths) == 0x10000
+        assert widths.width_of(0xFFFF) == 500

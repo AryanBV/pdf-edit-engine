@@ -44,6 +44,7 @@ from pdf_edit_engine.pagetext import (
     link_box,
     links,
     notes,
+    sheet,
     shift_drawing,
     shift_link,
 )
@@ -735,8 +736,7 @@ class _Rewrap:
                     return False
         if not new_line:
             return True
-        page = [float(v) for v in self._page.cropbox]
-        if bottom < max(page[1], self._show.clip_bottom):
+        if bottom < max(sheet(self._page)[1], self._show.clip_bottom):
             return False
         for box in [*self._text.drawn, *notes(self._page)]:
             beside = box.x0 >= self._limit + CLEARANCE * em or box.x1 <= left
