@@ -80,4 +80,12 @@ jobs:
         # image, NOT a dependency we ship. CVE-2026-3219 has no fix
         # version released yet (tracked upstream); revisit this ignore
         # whenever a fixed pip release lands.
-        run: python -m pip_audit --skip-editable --ignore-vuln CVE-2026-3219
+        #
+        # `--ignore-vuln CVE-2026-137940` is a crash in Pillow's ImageMath
+        # (<= 13.0.0, no fixed version yet). Pillow comes in through pikepdf
+        # and reportlab; neither they nor this library use ImageMath. Remove
+        # this ignore as soon as a fixed Pillow is out.
+        run: >-
+          python -m pip_audit --skip-editable
+          --ignore-vuln CVE-2026-3219
+          --ignore-vuln CVE-2026-137940
