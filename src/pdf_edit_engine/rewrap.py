@@ -6,15 +6,21 @@ decides which words go where. It moves the glyphs that are on the page, each
 with its own font, size and colour, instead of setting the paragraph anew, so
 bold words, links and underlines come along.
 
-It would rather do nothing than guess: whenever something in the paragraph
-cannot be placed with certainty (a formula, a picture, a link that would break
-in two, no free line below) it returns ``None`` and the edit stays on its line.
+It would rather do nothing than guess. Two lines belong together only when the
+text says so: the second goes on in small letters, or the lines around it prove
+where the column ends. Lines of about the same length are no proof: the points of
+a list and the articles of an invoice look like that too. And whenever something
+in the paragraph cannot be placed with certainty (a formula, a picture, a link
+that would break in two, no free line below) it returns ``None`` and the edit
+stays on its line.
 """
 
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 from pdf_edit_engine.pagetext import (
@@ -32,10 +38,10 @@ from pdf_edit_engine.pagetext import (
     Token,
     Vec,
     can_move,
-    columns_of,
     glyph_length,
     link_box,
     links,
+    notes,
     shift_drawing,
     shift_link,
 )
@@ -57,8 +63,16 @@ _MIN_COLUMN = 15.0  # narrower blocks are lists and addresses, not wrapped text
 _DEFAULT_LEADING = 1.4
 _AIR_BELOW = 0.55  # under the baseline of a new line, before whatever comes next
 _SHORT = 0.6  # of the column: a line that is not full
+_CELL = 8.0  # text beside the line that is narrower than this is a table's
+_TABLE_STEP = 1.7  # lines with text beside them that are further apart are, too
+_MARKER = 3.0  # a bullet or a number stands no further to the left
 
 _SENTENCE_END = frozenset(".!?:")
+_BULLETS = frozenset(
+    "-\u2010\u2011\u2012\u2013\u2014*\u00b7\u2022\u2023\u2043\u25aa\u25ab\u25cf\u25cb\u25e6\u25a0\u25a1\u2713\u2192"
+)
+_HYPHENS = frozenset("-\u00ad\u2010")
+_COUNT = re.compile(r"\(?(\d{1,3}|[A-Za-z]|[ivxIVX]{2,4})[.)]")
 
 _NO_KEY: Key = (0, None, 0)
 
@@ -158,6 +172,7 @@ class _Rewrap:
         self._decoded: dict[tuple[str, bytes], str] = {}
         self._space = self._space_width()
         self._justified = False
+        self._columns = text.columns(show.height)
 
     def run(self, matched: list[Token], codes: bytes) -> tuple[Change, dict[int, list[Any]]] | None:
         rows, leading = self._paragraph(matched)
@@ -222,49 +237,57 @@ class _Rewrap:
         visible = [t for t, s in cells if not self._is_blank(t, s)] or [t for t, _ in cells]
         return max(t.x + t.width for t in visible)
 
-    def _first_word(self, cells: list[_Cell]) -> float:
-        """Width of the first word."""
+    def _first_word(self, cells: list[_Cell]) -> tuple[str, float]:
+        """The first word and its width."""
         start = end = cells[0][0].x
+        word = ""
         for token, show in cells:
             if self._is_blank(token, show) or token.x - end > _WORD_GAP * self._em:
                 break
+            word += self._decode(token, show)
             end = token.x + token.width
-        return end - start
-
-    def _columns(self, row: Row) -> list[Row]:
-        return columns_of(row, self._em)
+        return word, end - start
 
     def _paragraph(self, matched: list[Token]) -> tuple[list[Row], float]:
         """The lines from the edited one down that its words may flow into, and the leading."""
         rows = self._text.rows(self._em)
-        at = next(
-            n for n, row in enumerate(rows) if any(t.key == matched[0].key for t, _ in row.cells)
-        )
-        mine = next(
-            chain
-            for chain in self._columns(rows[at])
-            if any(t.key == matched[0].key for t, _ in chain.cells)
-        )
-        above = self._neighbours(mine, rows[:at][::-1], up=True)
-        below = self._neighbours(mine, rows[at + 1 :], up=False)
+        at, column = self._text.columns_at(matched[0].key, self._em)
+        mine = self._columns[at][column]
+        above = self._neighbours(mine, range(at - 1, -1, -1), up=True)
+        below = self._neighbours(mine, range(at + 1, len(rows)), up=False)
         if above and below:
             # One leading per paragraph: a wider step is where it ends.
             step = above[0].y - mine.y
             if abs((mine.y - below[0].y) - step) > 0.15 * self._em:
                 below = []
+        above, below = self._within_cell(mine, above, below)
         block = [*above[::-1], mine, *below]
-        self._limit = min(self._limit, self._column(block))
+        joins = [self._goes_on(row) for row in block[1:]]
+        full = max(
+            (self._right(row.cells) for row, on in zip(block, joins, strict=False) if on),
+            default=math.inf,
+        )
+        self._limit = min(self._limit, self._column(block, joins))
 
+        replaced = {t.key for t in matched}
         flowing = [mine]
         for row in below:
             before = flowing[-1]
-            needs = self._right(before.cells) + self._space + self._first_word(row.cells)
-            if needs <= self._limit:
-                break  # it would have fitted: the line was ended on purpose
-            short = self._right(row.cells) - row.left < _SHORT * (self._limit - row.left)
-            if short and self._last_letter(before.cells) in _SENTENCE_END:
-                break  # as likely a line of its own ("Total"): never join two paragraphs
             flowing.append(row)
+            if any(t.key in replaced for t, _ in row.cells):
+                continue  # the match itself runs on into this line
+            needs = self._right(before.cells) + self._space + self._first_word(row.cells)[1]
+            short = self._right(row.cells) - row.left < _SHORT * (self._limit - row.left)
+            sentence_ends = self._last_letter(before.cells) in _SENTENCE_END
+            if (
+                needs <= self._limit  # it would have fitted: the line was ended on purpose
+                or (short and sentence_ends)  # as likely a line of its own ("Total")
+                or self._starts_point(row)
+                # A capital letter goes on only where the column is known to end here.
+                or (not self._goes_on(row) and needs <= full)
+            ):
+                flowing.pop()
+                break
         if len(block) > 1:
             n = next(i for i, row in enumerate(block) if row is flowing[-1])
             leading = block[n - 1].y - block[n].y if n else block[0].y - block[1].y
@@ -294,13 +317,62 @@ class _Rewrap:
         self._limit = min(self._limit, max(ends) + EPS)
         return True
 
-    def _neighbours(self, start: Row, rows: list[Row], *, up: bool) -> list[Row]:
+    def _goes_on(self, row: Row) -> bool:
+        """True when the line starts in the middle of a sentence: with a small letter."""
+        first = self._first_word(row.cells)[0][:1]
+        small = first.islower() or (first.isalpha() and first.lower() == first.upper())
+        return small and not self._starts_point(row)
+
+    def _starts_point(self, row: Row) -> bool:
+        """True for a line with a bullet or a number of its own, in the text or beside it."""
+        word = self._first_word(row.cells)[0]
+        if word[:1] in _BULLETS or _COUNT.fullmatch(word):
+            return True
+        reach, left = _MARKER * self._em, row.left - EPS
+        at, _ = self._text.columns_at(row.cells[0][0].key, self._em)
+        for column in self._columns[at]:
+            if column.right <= left and left - column.right <= reach and len(column.cells) <= 4:
+                return True
+        for box in self._text.drawn:
+            small = max(box.x1 - box.x0, box.y1 - box.y0) <= 0.7 * self._em
+            beside = box.x1 <= left and left - box.x1 <= reach
+            if small and beside and row.y - 0.1 * self._em <= box.y0 <= row.y + 0.7 * self._em:
+                return True
+        return False
+
+    def _within_cell(
+        self, mine: Row, above: list[Row], below: list[Row]
+    ) -> tuple[list[Row], list[Row]]:
+        """The lines above and below as far as they are in the same cell of a table.
+
+        A line of a table has other cells beside it, and only the first line of
+        a cell has. Two columns of text are told from a table by their width.
+        """
+        beside: dict[int, bool] = {}  # line of the block: all text beside it is narrow
+        for row in (*above, mine, *below):
+            at, own = self._text.columns_at(row.cells[0][0].key, self._em)
+            others = [c for k, c in enumerate(self._columns[at]) if k != own]
+            if others:
+                beside[id(row)] = all(c.right - c.left < _CELL * self._em for c in others)
+        steps = [a.y - b.y for a, b in ((mine, r) for r in below[:1])]
+        steps += [a.y - mine.y for a in above[:1]]
+        apart = bool(steps) and min(steps) > _TABLE_STEP * self._em
+        if not beside or (2 * sum(beside.values()) <= len(beside) and not apart):
+            return above, below
+        first_below = next((n for n, row in enumerate(below) if id(row) in beside), len(below))
+        if id(mine) in beside:
+            return [], below[:first_below]
+        first_above = next((n for n, row in enumerate(above) if id(row) in beside), len(above))
+        return above[: first_above + 1], below[:first_below]
+
+    def _neighbours(self, start: Row, rows: range, *, up: bool) -> list[Row]:
         """Lines next to ``start`` that are set like it: same size, left edge and leading."""
         found: list[Row] = []
         last, step = start, 0.0
         right = self._right(start.cells)
-        for row in rows:
-            beside = [c for c in self._columns(row) if c.left < right]
+        for n in rows:
+            row = self._text.rows(self._em)[n]
+            beside = [c for c in self._columns[n] if c.left < right]
             chain = next((c for c in beside if self._right(c.cells) > last.left), None)
             if chain is None:
                 continue
@@ -323,20 +395,21 @@ class _Rewrap:
             last = chain
         return found
 
-    def _column(self, block: list[Row]) -> float:
+    def _column(self, block: list[Row], joins: list[bool]) -> float:
         """Right edge of the column, read off the lines that were wrapped in it.
 
-        Each line but the last ends because the next word did not fit, so the
-        edge lies between the longest line and the shortest "line plus next
-        word". Infinite when the lines do not say.
+        A line whose sentence goes on below ends because the next word did not
+        fit, so the edge lies between the longest line and the shortest "line
+        plus next word". Infinite when the lines do not say.
         """
-        if len(block) < 3:
+        if len(block) < 3 or not any(joins):
             return math.inf
         ends = [self._right(row.cells) for row in block]
         longest = max(ends)
         shortest = min(
-            end + self._space + self._first_word(row.cells)
-            for end, row in zip(ends, block[1:], strict=False)
+            end + self._space + self._first_word(row.cells)[1]
+            for end, row, on in zip(ends, block[1:], joins, strict=False)
+            if on
         )
         wide = longest - min(row.left for row in block) >= _MIN_COLUMN * self._em
         if not wide or shortest <= longest:
@@ -459,6 +532,8 @@ class _Rewrap:
             lines[-1].append(word)
             x += word.width + word.space
 
+        if any(self._hyphen_moves(a, b) for line in lines for a, b in pairwise(line)):
+            return None
         placed: list[tuple[_Atom, float, int]] = []
         for row, line in enumerate(lines):
             x = left = self._left(rows, row)
@@ -471,6 +546,16 @@ class _Rewrap:
                     placed.append((atom, x + offset, row))
                 x += word.width + word.space + stretch
         return placed
+
+    def _hyphen_moves(self, word: _Word, following: _Word) -> bool:
+        """True for a word that was parted at the end of a line and would now stand in one.
+
+        Whether "communi-cation" keeps its hyphen the page does not say.
+        """
+        last = word.letters[-1].token if word.letters else None
+        if last is None or following.starts_row is None:
+            return False
+        return self._decode(last, self._text.shows[last.key[0]]) in _HYPHENS
 
     def _left(self, rows: list[Row], row: int) -> float:
         return rows[min(row, len(rows) - 1)].left
@@ -524,10 +609,11 @@ class _Rewrap:
         page = [float(v) for v in self._page.cropbox]
         if bottom < max(page[1], self._show.clip_bottom):
             return False
-        for box in self._text.drawn:
+        for box in [*self._text.drawn, *notes(self._page)]:
             beside = box.x0 >= self._limit + CLEARANCE * em or box.x1 <= left
             under = box.y1 <= bottom or box.y0 >= lines[len(rows) - 1] - 0.35 * em
-            holds = box.x0 <= left and box.x1 >= self._limit and box.y0 <= bottom
+            around = box.y0 <= bottom and box.y1 >= lines[0]
+            holds = around and box.x0 <= left and box.x1 >= self._limit
             if not beside and not under and not holds:
                 return False
         return True

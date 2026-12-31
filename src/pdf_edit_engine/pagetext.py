@@ -45,11 +45,17 @@ _PATH = frozenset({"m", "l", "c", "v", "y", "re", "h"})
 _PAINT = frozenset({"S", "s", "f", "F", "f*", "B", "b", "B*", "b*"})
 
 _IMAGE = frozenset({"Do", "INLINE IMAGE"})
+_NO_MATRIX = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 _NEUTRAL = (1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 
 # Distances in ems (heights of the edited text).
 SENTENCE_GAP = 0.8  # text closer than this continues the sentence; further is a column
 CLEARANCE = 0.25  # air kept in front of whatever does not move
+_NARROW = 0.1  # the least gap that can part two columns, when the next line has it too
+_NEXT_ROW = 3.0  # rows of a table stand no further apart
+
+_ON_WORDS = frozenset({"/Link", "/Highlight", "/Underline", "/StrikeOut", "/Squiggly"})
+_HIDDEN = 2 | 32  # annotation flags: hidden, no view
 
 EPS = 0.005  # points; below this a correction is noise
 
@@ -243,7 +249,7 @@ class Show:
 
 @dataclass(slots=True)
 class Drawn:
-    """A painted path (a rule, an underline, a border, a background) or a picture."""
+    """A painted path (a rule, an underline, a border, a background), a picture or a form."""
 
     x0: float
     y0: float
@@ -263,12 +269,31 @@ class PageText:
     paths: dict[int, tuple[float, ...]]  # matrix each path operator runs under
     drawn: list[Drawn]
     _rows: dict[float, list[Row]] = field(default_factory=dict)
+    _columns: dict[float, list[list[Row]]] = field(default_factory=dict)
+    _places: dict[float, dict[Key, tuple[int, int]]] = field(default_factory=dict)
 
     def rows(self, em: float) -> list[Row]:
         """All upright text of the page as lines, top to bottom (:func:`_rows_of`)."""
         if em not in self._rows:
             self._rows[em] = _rows_of(self, em)
         return self._rows[em]
+
+    def columns(self, em: float) -> list[list[Row]]:
+        """Each of :meth:`rows`, cut into its columns (:func:`_columns_of`)."""
+        if em not in self._columns:
+            self._columns[em] = _columns_of(self.rows(em), em)
+        return self._columns[em]
+
+    def columns_at(self, key: Key, em: float) -> tuple[int, int]:
+        """Row and column the glyph ``key`` stands in."""
+        if em not in self._places:
+            self._places[em] = {
+                token.key: (n, k)
+                for n, row in enumerate(self.columns(em))
+                for k, column in enumerate(row)
+                for token, _ in column.cells
+            }
+        return self._places[em][key]
 
 
 def _op(inst: Any) -> str:
@@ -349,10 +374,12 @@ def read_page(
             path, clipping = [], False
             continue
         if op in _IMAGE:
-            if op != "Do" or _is_image(page, inst):
-                corners = _path_points("re", [0, 0, 1, 1], tracker.ctm)
-                xs, ys = [p[0] for p in corners], [p[1] for p in corners]
-                text.drawn.append(Drawn(min(xs), min(ys), max(xs), max(ys), i, i))
+            corners = _form_corners(page, inst) if op == "Do" else None
+            corners = corners or _path_points("re", [0, 0, 1, 1], _NO_MATRIX)
+            a, b, c, d, e, f = tracker.ctm
+            xs = [x * a + y * c + e for x, y in corners]
+            ys = [x * b + y * d + f for x, y in corners]
+            text.drawn.append(Drawn(min(xs), min(ys), max(xs), max(ys), i, i))
             continue
         if op == "q":
             clips.append(clip)
@@ -364,12 +391,17 @@ def read_page(
     return text
 
 
-def _is_image(page: pikepdf.Page, inst: Any) -> bool:
+def _form_corners(page: pikepdf.Page, inst: Any) -> list[Vec] | None:
+    """The corners of a form's box in user space; ``None`` for a picture, which is 1 by 1."""
     try:
-        name = str(_operands(inst)[0])
-        return bool(page["/Resources"]["/XObject"][name].get("/Subtype") == "/Image")
-    except (KeyError, IndexError, TypeError):
-        return False
+        form = page["/Resources"]["/XObject"][str(_operands(inst)[0])]
+        if form.get("/Subtype") != "/Form":
+            return None
+        x0, y0, x1, y1 = (float(v) for v in form["/BBox"])
+        matrix = tuple(float(v) for v in form.get("/Matrix", _NO_MATRIX))
+        return _path_points("re", [x0, y0, x1 - x0, y1 - y0], matrix)
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+        return None
 
 
 def _linear(matrix: tuple[float, ...]) -> Linear:
@@ -909,20 +941,32 @@ def link_box(link: Any) -> Drawn:
 
 
 def links(page: pikepdf.Page) -> list[Any]:
+    """Annotations that belong to words and move with them: links, highlights, underlines."""
+    return [a for a in _annotations(page) if str(a.get("/Subtype")) in _ON_WORDS]
+
+
+def notes(page: pikepdf.Page) -> list[Drawn]:
+    """Where stamps, form fields and other visible annotations stand."""
+    return [
+        link_box(a)
+        for a in _annotations(page)
+        if str(a.get("/Subtype")) not in _ON_WORDS | {"/Popup", "/Text"}
+        and not int(a.get("/F", 0)) & _HIDDEN
+    ]
+
+
+def _annotations(page: pikepdf.Page) -> list[Any]:
+    """The annotations of the page that have a place; damaged entries are left out."""
     annots = page.get("/Annots")
-    if annots is None:
+    if not isinstance(annots, pikepdf.Array):
         return []
-    return [a for a in annots if _is_link(a)]
+    return [a for a in annots if isinstance(a, pikepdf.Dictionary) and _has_rect(a)]
 
 
-def _is_link(annotation: Any) -> bool:
-    """False for whatever else stands in ``/Annots``, damaged entries included."""
-    if not isinstance(annotation, pikepdf.Dictionary):
-        return False
-    rect = annotation.get("/Rect")
+def _has_rect(annotation: Any) -> bool:
     try:
-        return annotation.get("/Subtype") == "/Link" and len([float(v) for v in rect]) == 4  # type: ignore[union-attr]
-    except (TypeError, ValueError):
+        return len([float(v) for v in annotation["/Rect"]]) == 4
+    except (KeyError, TypeError, ValueError):
         return False
 
 
@@ -977,15 +1021,48 @@ def _rows_of(text: PageText, em: float) -> list[Row]:
     return rows
 
 
-def columns_of(row: Row, em: float) -> list[Row]:
-    """The line cut where the gap is too wide for a sentence."""
-    columns = [Row(row.y, [row.cells[0]])]
-    end = row.cells[0][0].x + row.cells[0][0].width
-    for cell in row.cells[1:]:
-        if cell[0].x - end > SENTENCE_GAP * em:
-            columns.append(Row(row.y, []))
-        columns[-1].cells.append(cell)
-        end = max(end, cell[0].x + cell[0].width)
+def _columns_of(rows: list[Row], em: float) -> list[list[Row]]:
+    """Each line cut into its columns.
+
+    A gap too wide for a sentence is one between columns. So is a narrow one
+    without a space glyph when the line above or below is cut at the same
+    places: a table in plain HTML has its columns 3 points apart.
+    """
+    pieces: list[list[Row]] = []
+    wide: list[list[bool]] = []  # the gap in front of each piece
+    for row in rows:
+        cut, gaps = [Row(row.y, [row.cells[0]])], [True]
+        before = row.cells[0][0]
+        end = before.x + before.width
+        for cell in row.cells[1:]:
+            gap = cell[0].x - end
+            too_wide = gap > SENTENCE_GAP * em
+            if too_wide or (gap > _NARROW * em and not before.blank and not cell[0].blank):
+                cut.append(Row(row.y, []))
+                gaps.append(too_wide)
+            cut[-1].cells.append(cell)
+            before, end = cell[0], max(end, cell[0].x + cell[0].width)
+        pieces.append(cut)
+        wide.append(gaps)
+
+    def alike(n: int, m: int) -> bool:
+        if not 0 <= m < len(rows) or len(pieces[n]) != len(pieces[m]) or len(pieces[n]) < 2:
+            return False
+        if abs(rows[n].y - rows[m].y) > _NEXT_ROW * em:
+            return False
+        pairs = list(zip(pieces[n], pieces[m], strict=True))[1:]
+        return all(abs(a.left - b.left) <= 0.1 or abs(a.right - b.right) <= 0.1 for a, b in pairs)
+
+    columns: list[list[Row]] = []
+    for n, cut in enumerate(pieces):
+        table = not all(wide[n]) and (alike(n, n - 1) or alike(n, n + 1))
+        joined = [cut[0]]
+        for piece, too_wide in zip(cut[1:], wide[n][1:], strict=True):
+            if too_wide or table:
+                joined.append(piece)
+            else:
+                joined[-1] = Row(piece.y, [*joined[-1].cells, *piece.cells])
+        columns.append(joined)
     return columns
 
 

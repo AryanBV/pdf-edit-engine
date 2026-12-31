@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 from pdf_edit_engine.errors import OperatorError
@@ -33,7 +34,6 @@ from pdf_edit_engine.pagetext import (
     Token,
     Vec,
     can_move,
-    columns_of,
     glyph_length,
     instructions,
     link_box,
@@ -59,6 +59,9 @@ if TYPE_CHECKING:
 _Ops = list[Any]
 
 _TIED = 0.5  # ems an underline or a background may reach past its text
+_WORD_GAP = 0.15  # ems; letters further apart than this are two words
+_COLUMN_AIR = SENTENCE_GAP + 0.05  # ems kept in front of other text, or it reads as one
+_NUMBER = 8.0  # ems; what is longer is no number in a column of numbers
 _ALIGNED = 0.2  # points two edges may differ and still be one line down the page
 
 
@@ -116,15 +119,17 @@ def place_text(
     edit = _Edit(ops, page, resolver, width_cache, resolver_cache, observed)
     lines = _split_lines(characters)
     if len(lines) == 1:
-        return edit.on_one_line(characters, new_text, rewrap_allowed)
-    if rewrap_allowed:
-        whole = edit.over_several_lines(characters, new_text)
-        if whole is not None:
-            return whole
-    done: list[Placement] = []
-    # Last line first: what an edit moves always comes after it.
-    for chars, piece in reversed(list(zip(lines, _split_text(new_text, lines), strict=True))):
-        done.append(edit.on_one_line(chars, piece, rewrap_allowed=False))
+        parts = share_among_columns(characters, new_text)
+        if parts is None:
+            raise OperatorError("the match runs over several columns")
+        if len(parts) == 1:
+            return edit.on_one_line(*parts[0], rewrap_allowed)
+    elif rewrap_allowed and (whole := edit.over_several_lines(characters, new_text)) is not None:
+        return whole
+    else:
+        parts = list(zip(lines, _split_text(new_text, lines), strict=True))
+    # Last part first: what an edit moves always comes after it.
+    done = [edit.on_one_line(chars, piece, rewrap_allowed=False) for chars, piece in parts[::-1]]
     return Placement(
         old_width=sum(d.old_width for d in done),
         new_width=sum(d.new_width for d in done),
@@ -132,6 +137,62 @@ def place_text(
         rotated=next((d.rotated for d in done if d.rotated is not None), None),
         right=max(d.right for d in done),
     )
+
+
+def share_among_columns(
+    characters: list[TextCharacter], new_text: str
+) -> list[tuple[list[TextCharacter], str]] | None:
+    """The new text for a match on one line, shared among the columns it runs over.
+
+    ``find`` reads "Payment 104" out of a table of contents although the two
+    stand far apart. Each word keeps its column: what is the same at either end
+    stays where it is, and otherwise words are shared one for one.
+
+    Returns:
+        The characters to replace and their text, column by column, left out
+        where nothing changes; ``None`` when nobody can tell which word goes where.
+    """
+    columns = [[characters[0]]]
+    for before, ch in pairwise(characters):
+        gap = ch.page_x - before.page_x - before.width
+        # Behind a space glyph a gap is as likely a justified line pulled apart.
+        limit = SENTENCE_GAP * (4 if before.unicode_char.isspace() else 1)
+        if gap > limit * ch.height and ch.height > 0:
+            columns.append([])
+        columns[-1].append(ch)
+    if len(columns) == 1 or not new_text:
+        return [(characters, new_text)]
+
+    old = [_read_out(column) for column in columns]
+    new: list[str | None] = [None] * len(old)
+    first, last, rest = 0, len(old) - 1, new_text
+    while first < last and rest.endswith(" " + old[last]):
+        rest, last = rest[: -len(old[last]) - 1], last - 1
+    while first < last and rest.startswith(old[first] + " "):
+        rest, first = rest[len(old[first]) + 1 :], first + 1
+    if first == last:
+        new[first] = rest
+    else:
+        words, counts = rest.split(" "), [len(text.split()) for text in old[first : last + 1]]
+        if len(words) != sum(counts):
+            return None
+        for n, count in enumerate(counts, first):
+            new[n], words = " ".join(words[:count]), words[count:]
+    return [
+        (column, text)
+        for column, text, was in zip(columns, new, old, strict=True)
+        if text is not None and text != was
+    ] or [(columns[0], old[0])]
+
+
+def _read_out(characters: list[TextCharacter]) -> str:
+    """The characters as text, with a space where there is only the distance of one."""
+    text = characters[0].unicode_char
+    for before, ch in pairwise(characters):
+        if ch.page_x - before.page_x - before.width > _WORD_GAP * ch.height:
+            text += " "
+        text += ch.unicode_char
+    return " ".join(text.split())
 
 
 def with_cut_letters(
@@ -412,7 +473,7 @@ class _Edit:
         change = Change()
         growth = visible - old_width
         in_place = _splice(
-            text, matched, codes, len(new_text), characters, self._page, self._width_cache
+            text, matched, codes, new_text, characters, self._page, self._width_cache
         )
         if in_place is not None:
             change.swap, change.move, growth = in_place
@@ -472,7 +533,7 @@ def _splice(
     text: PageText,
     matched: list[Token],
     codes: bytes,
-    length: int,
+    new_text: str,
     characters: list[TextCharacter],
     page: pikepdf.Page,
     width_cache: GlyphWidthCache,
@@ -488,8 +549,18 @@ def _splice(
     """
     shows = [text.shows[t.key[0]] for t in matched]
     show = shows[0]
+    length = len(new_text)
     if not (len(matched) == len(characters) == length == len(codes) // show.byte_width):
         return None
+    for n, (a, b) in enumerate(pairwise(matched)):
+        gap = (b.x - a.x) * show.ahead[0] + (b.y - a.y) * show.ahead[1] - a.width
+        if gap > _WORD_GAP * show.height:
+            # The room between two words, which has to stay between two words.
+            was = "".join(ch.unicode_char for ch in characters[n : n + 2])
+            if [c.isspace() for c in was] != [c.isspace() for c in new_text[n : n + 2]]:
+                return None
+            if not any(c.isspace() for c in was):
+                return None
     if any((s.font, s.size, s.scaling) != (show.font, show.size, show.scaling) for s in shows):
         return None
     swap: dict[Key, tuple[bytes, Vec]] = {}
@@ -523,11 +594,17 @@ class _Line:
         self._base = matched[0].y
         self._last = max((k[0], k[1] or 0, k[2]) for k in (t.key for t in matched))
         self._matched = {t.key for t in matched}
+        at, column = text.columns_at(matched[0].key, self._em)
+        columns = text.columns(self._em)[at]
+        self._column = columns[column].left  # where its column starts
+        self._next_columns = [c.left for c in columns if c.left > self._end - 0.15 * self._em]
         self.before: list[Token] = []  # the sentence up to the edit
         self.behind: list[Token] = []  # and after it
         self.beside_columns = False  # other text stands on the same line
         self._stop = math.inf  # the first thing on the right that stays
+        self._air = CLEARANCE  # ems kept in front of it
         self._wall = -math.inf  # the last thing on the left
+        self._left_limit = -math.inf  # how far the line may grow that way
         self._tied: list[Drawn] = []
         self._tied_links: list[Any] = []
         self._collect()
@@ -543,7 +620,7 @@ class _Line:
                 # Keep as much air on the right as the frame has on the left.
                 air = max(CLEARANCE * self._em, min(self._left - box.x0, 2 * self._em))
                 self._limit = min(self._limit, max(self._right, box.x1 - air))
-                self._wall = max(self._wall, box.x0 + air - CLEARANCE * self._em)
+                self._left_limit = max(self._left_limit, box.x0 + air)
 
     @property
     def right(self) -> float:
@@ -553,14 +630,14 @@ class _Line:
     @property
     def limit(self) -> float:
         """Where text on this line has to end."""
-        return min(self._limit, self._stop - CLEARANCE * self._em)
+        return min(self._limit, self._stop - self._air * self._em)
 
     def room(self) -> float:
         """How much longer the line can get."""
         right = max(0.0, self.limit - self._right)
         if self.leftwards == 0.0:
             return right
-        left = max(0.0, self._left - self._wall - CLEARANCE * self._em)
+        left = max(0.0, self._left - self._left_limit)
         return left if self.leftwards == 1.0 else 2 * min(left, right)
 
     def tightness(self, growth: float) -> float:
@@ -607,8 +684,9 @@ class _Line:
         right = self._end
         for token, show in sorted(ahead, key=lambda pair: pair[0].x):
             follows = (token.key[0], token.key[1] or 0, token.key[2]) > self._last
-            if token.x - right > SENTENCE_GAP * em or not self._joins(token, show) or not follows:
-                self._stop = token.x
+            another = token.x - right > SENTENCE_GAP * em or token.x in self._next_columns
+            if another or not self._joins(token, show) or not follows:
+                self._stop, self._air = token.x, _COLUMN_AIR
                 self.beside_columns = True
                 break
             self.behind.append(token)
@@ -617,8 +695,9 @@ class _Line:
         left = self._start
         for token, show in sorted(back, key=lambda pair: -pair[0].x):
             end = token.x + token.width
-            if left - end > SENTENCE_GAP * em or not self._joins(token, show):
-                self._wall = end
+            another = left - end > SENTENCE_GAP * em or token.x < self._column - EPS
+            if another or not self._joins(token, show):
+                self._wall, self._left_limit = end, end + _COLUMN_AIR * em
                 self.beside_columns = True
                 break
             self.before.append(token)
@@ -641,9 +720,9 @@ class _Line:
         wide = area > width + self._em and width > 0.5 * area
         others = [
             column
-            for row in self._text.rows(self._em)
-            for column in columns_of(row, self._em)
-            if abs(row.y - self._base) > 0.5 * self._em
+            for row in self._text.columns(self._em)
+            for column in row
+            if abs(column.y - self._base) > 0.5 * self._em
             and any(not token.blank for token, _ in column.cells)
         ]
 
@@ -654,7 +733,11 @@ class _Line:
         rights = [c for c in others if same(c.right, self._right)]
         # A column that shares its left edge with two more is set from the left.
         own_left = [c for c in rights if sum(same(c.left, o.left) for o in others) <= 2]
-        if not wide and own_left and len(rights) > len(lefts):
+        # Lines of a paragraph that share both edges are justified, whatever the edited
+        # one does: its first line starts further in.
+        same_left = max((sum(same(c.left, o.left) for o in rights) for c in rights), default=0)
+        justified = same_left > 1 and 2 * same_left > len(rights) and width > _NUMBER * self._em
+        if not wide and not justified and own_left and len(rights) > len(lefts):
             return 1.0
         if lefts or rights:
             return 0.0
@@ -690,13 +773,14 @@ class _Line:
     def _halt(self, x: float) -> None:
         """Something at ``x`` stays, and so does the text behind it."""
         if x < self._stop:
-            self._stop = x
+            self._stop, self._air = x, CLEARANCE
             self.behind = [t for t in self.behind if t.x + 0.5 * t.width < x]
 
     def _hold_back(self, x: float) -> None:
         """The same on the left."""
         if x > self._wall:
             self._wall = x
+            self._left_limit = max(self._left_limit, x + CLEARANCE * self._em)
             self.before = [t for t in self.before if t.x + 0.5 * t.width > x]
 
     def _belongs(self, box: Drawn) -> bool:
@@ -723,14 +807,14 @@ class _Line:
         """Where text may end: as far from the right edge as it starts from the left."""
         box = [float(v) for v in self._page.cropbox]
         if self.leftwards == 0.5:  # centred lines say nothing about the margins
-            self._wall = max(self._wall, box[0] + 2 * self._em)
+            self._left_limit = max(self._left_limit, box[0] + 2 * self._em)
             return box[2] - 2 * self._em
         tokens = [t for s in self._text.shows.values() if s.upright for t in s.glyphs()]
         left = max(0.0, min(t.x for t in tokens) - box[0])
         widest = right_edge(tokens)
         # The same the other way round, for lines that grow to the left.
         edge = min(min(t.x for t in tokens), box[0] + max(0.0, box[2] - widest))
-        self._wall = max(self._wall, edge - CLEARANCE * self._em)
+        self._left_limit = max(self._left_limit, edge)
         return min(box[2], max(widest, box[2] - left))
 
     def carry_drawings(self, moved: Callable[[float], float]) -> dict[int, list[Any]]:
