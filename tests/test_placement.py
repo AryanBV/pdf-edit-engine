@@ -758,6 +758,30 @@ def test_an_underline_on_a_plain_page_moves_with_its_word(tmp_path: Path, out: P
     assert rects[0].y0 == pytest.approx(line_of(out, "Kochi")[0].y - 2, abs=TOLERANCE)
 
 
+def test_a_picture_behind_a_word_keeps_its_frame(tmp_path: Path, out: Path) -> None:
+    """Its clip must not move: the picture does not, and would be cut off."""
+    source = tmp_path / "in.pdf"
+
+    def page(font: EmbeddedFont) -> str:
+        left = 30 + font.advance("Hello ", 12)
+        width = font.advance("brave", 12)
+        frame = f"{left + 1:.2f} 98 {width - 2:.2f} 11 re W n"  # it crops the picture
+        picture = f"{width:.2f} 0 0 13 {left:.2f} 97 cm BI /W 1 /H 1 /BPC 8 /CS /G ID x EI"
+        line = f"BT /F1 12 Tf 30 100 Td {show(font, 'Hello brave world')} ET"
+        return f"q {frame} q {picture} Q Q {line}"
+
+    build_placed_text_pdf(source, page)
+
+    def frames(path: Path) -> list[list[float]]:
+        with pikepdf.open(path) as pdf:
+            ops = pikepdf.parse_content_stream(pdf.pages[0])
+            return [[float(v) for v in o.operands] for o in ops if str(o.operator) == "re"]
+
+    edit(source, out, "brave", "courageous")
+    assert len(frames(source)) == 1
+    assert frames(out) == frames(source)
+
+
 @pytest.mark.parametrize("below", ["Total", ""])
 def test_a_line_in_several_pieces_is_not_set_anew(tmp_path: Path, out: Path, below: str) -> None:
     """Without room for a new line the paragraph used to be set anew all the same, in one

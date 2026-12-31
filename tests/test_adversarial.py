@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -499,6 +500,13 @@ class TestDamagedPages:
 
     def test_a_range_of_widths_ends_with_the_last_code_there_is(self) -> None:
         """Twenty million entries would take more than a gigabyte."""
-        widths = parse_cid_widths(pikepdf.Object.parse(b"<< /W [0 20000000 500] >>"))
+        widths = parse_cid_widths(pikepdf.Object.parse(b"<< /W [-20000000 20000000 500] >>"))
         assert len(widths) == 0x10000
         assert widths.width_of(0xFFFF) == 500
+
+    def test_a_table_of_widths_that_repeats_itself_is_not_read_to_the_end(self) -> None:
+        """A thousand times every code there is: a few hundred bytes, compressed."""
+        table = pikepdf.Object.parse(b"<< /W [" + b"0 65535 500 " * 1000 + b"] >>")
+        start = time.perf_counter()
+        assert parse_cid_widths(table).width_of(7) == 500
+        assert time.perf_counter() - start < 2

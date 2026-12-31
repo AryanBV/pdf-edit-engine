@@ -72,6 +72,7 @@ def parse_cid_widths(cid_font: pikepdf.Dictionary) -> GlyphWidths:
         return widths
     w_array: pikepdf.Array = cid_font["/W"]  # type: ignore[assignment]
     w_items: list[pikepdf.Object] = list(w_array)
+    room = _LAST_CID + 1  # a table that lists more than all codes repeats itself
     i = 0
     while i < len(w_items):
         cid_start = int(w_items[i])
@@ -90,7 +91,9 @@ def parse_cid_widths(cid_font: pikepdf.Dictionary) -> GlyphWidths:
                 break
             cid_end = int(next_item)
             width = float(w_items[i + 1])
-            for cid in range(cid_start, min(cid_end, _LAST_CID) + 1):
+            codes = range(max(cid_start, 0), min(cid_end, _LAST_CID) + 1)[:room]
+            room -= len(codes)
+            for cid in codes:
                 widths[cid] = width
             i += 2
     return widths

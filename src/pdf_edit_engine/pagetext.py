@@ -920,8 +920,10 @@ _Shift = Callable[[float], float]
 
 def can_move(text: PageText, box: Drawn) -> bool:
     """True for a path whose own coordinates run along the page's; never for a picture."""
+    if not any(i in text.paths for i in range(box.first, box.last)):
+        return False
     frames = [text.paths[i] for i in _own_paths(text, box)]
-    return bool(frames) and all(
+    return all(
         abs(m[1]) < 1e-6 and abs(m[2]) < 1e-6 and m[0] > _FLAT and abs(m[3]) > _FLAT for m in frames
     )
 
