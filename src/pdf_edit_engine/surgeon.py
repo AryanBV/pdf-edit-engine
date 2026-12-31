@@ -29,14 +29,15 @@ from pdf_edit_engine.models import (
     Edit,
     EditResult,
     FidelityReport,
+    Paragraph,
     TextMatch,
 )
 from pdf_edit_engine.pagetext import Bundle, expand, text_frame
 from pdf_edit_engine.placement import (
     can_carry_over,
     delete_text,
-    is_in_one_piece,
     place_text,
+    plain_paragraph,
     share_among_columns,
     stays_on_its_line,
     with_cut_letters,
@@ -1114,7 +1115,8 @@ def replace(
                     paragraphs = _detect_paragraphs_from_index(elements)
                     para = find_paragraph_for_match(paragraphs, match)
 
-                    if para is not None:
+                    rest = (resolver, width_cache, resolver_cache)
+                    if para is not None and _is_paragraph(para, ops, page, match, *rest):
                         font_key = font_name if font_name.startswith("/") else f"/{font_name}"
                         font_ref = page["/Resources"]["/Font"][font_key]
                         result = reflow_paragraph(
@@ -1243,7 +1245,31 @@ def _needs_reflow(
         frame.neutral
         and not stays_on_its_line(ops, page, match.characters, growth, *rest)
         and not can_carry_over(ops, page, match.characters, new_text, *rest)
-        and is_in_one_piece(ops, page, match.characters, *rest)
+    )
+
+
+def _is_paragraph(
+    para: Paragraph,
+    ops: _Ops,
+    page: pikepdf.Page,
+    match: TextMatch,
+    resolver: FontResolver,
+    width_cache: GlyphWidthCache,
+    resolver_cache: FontResolverCache,
+) -> bool:
+    """True when ``para`` is one paragraph and can be set anew without losing anything.
+
+    ``_detect_paragraphs_from_index`` goes by distance alone: it takes "Total 480"
+    below a paragraph for its last line. ``placement`` reads the text as well.
+    """
+    if not text_frame(ops, min(match.operator_refs)).upright:
+        return True  # it is refused where it is set anew (INV-B-8)
+    rest = (resolver, width_cache, resolver_cache)
+    lines = plain_paragraph(ops, page, match.characters, *rest)
+    return (
+        lines is not None
+        and len(lines) == para.line_count
+        and abs(lines[0] - para.first_line_y) <= 0.5 * match.characters[0].height
     )
 
 
@@ -1282,7 +1308,8 @@ def _try_reflow_match(
         elements = _build_index(page, page_num)
         paragraphs = _detect_paragraphs_from_index(elements)
         para = find_paragraph_for_match(paragraphs, match)
-        if para is None:
+        rest = (resolver, width_cache, resolver_cache)
+        if para is None or not _is_paragraph(para, ops, page, match, *rest):
             return None
 
         font_key = font_name if font_name.startswith("/") else f"/{font_name}"

@@ -3,9 +3,13 @@
 ## Text editing
 
 - Cross-paragraph reflow is not supported — text reflows within a single paragraph only
-- On pages that are neither scaled nor shifted (reportlab), a line that is full goes through `reflow_paragraph`: bold words within regular text lose their formatting there. On all other pages, files printed by Chrome included, the glyphs themselves move and keep their formatting
+- Words are carried over to the next line only when the text shows that both lines are one paragraph: the next line starts with a small letter, or the lines around it prove where the column ends. A paragraph whose lines all start with capital letters is not recognised, and its line is set tighter instead
+- When a paragraph has no free line below it and stands on a page that is neither scaled nor shifted (reportlab), it can still go through `reflow_paragraph`, which sets it anew; only when all its lines are in one font
 - `replace_block` and `insert_text_block` refuse pages that are scaled, flipped or shifted, files printed by Chrome included (`rotated_text_unsupported`, no output written); use `replace` there. `delete_block` works on them but leaves the gap open (`positioning_adjustment_skipped`)
-- Lines get no shorter: when the new text is shorter, the words of the next line are not pulled up
+- Lines get no shorter: when the new text is shorter, the words of the next line are not pulled up, and a justified line ends early
+- A paragraph with words parted at the line end ("communi-cation") keeps its lines: whether the hyphen belongs to the word is not in the file. The edited line is set tighter instead
+- A match that runs over several columns is refused when its new text cannot be shared among them word for word
+- Tested with real files from Chrome and Word; the ways LibreOffice, LaTeX and macOS write text are tested with hand-built pages only
 - When a paragraph is full to its last line and other text stands right below it, the edited line is set tighter instead (`kerning_compressed`)
 - A phrase that runs over a line end is found only with the line break in it (`"first\nsecond"`)
 - Text inside Form XObjects (reusable content streams) is not found or edited

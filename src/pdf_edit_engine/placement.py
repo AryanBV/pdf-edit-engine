@@ -45,7 +45,7 @@ from pdf_edit_engine.pagetext import (
     without_glyphs,
     write_change,
 )
-from pdf_edit_engine.rewrap import column_edge, in_one_piece, rewrap
+from pdf_edit_engine.rewrap import column_edge, plain_lines, rewrap
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -267,20 +267,21 @@ def can_carry_over(
     return edit.can_carry_over(characters, new_text)
 
 
-def is_in_one_piece(
+def plain_paragraph(
     ops: _Ops,
     page: pikepdf.Page,
     characters: list[TextCharacter],
     resolver: FontResolver,
     width_cache: GlyphWidthCache,
     resolver_cache: FontResolverCache,
-) -> bool:
-    """True when the lines of the paragraph are one operator each, all in one font.
+) -> list[float] | None:
+    """The baselines of the paragraph the match stands in, top to bottom.
 
-    Only such a paragraph can be set anew without losing something.
+    ``None`` unless its lines are one operator each, all in one font: only such a
+    paragraph can be set anew without losing something.
     """
     edit = _Edit(ops, page, resolver, width_cache, resolver_cache, None)
-    return edit.is_in_one_piece(characters)
+    return edit.plain_paragraph(characters)
 
 
 def _split_lines(characters: list[TextCharacter]) -> list[list[TextCharacter]]:
@@ -492,15 +493,14 @@ class _Edit:
         )
         return done is not None
 
-    def is_in_one_piece(self, characters: list[TextCharacter]) -> bool:
-        """See :func:`is_in_one_piece`."""
+    def plain_paragraph(self, characters: list[TextCharacter]) -> list[float] | None:
+        """See :func:`plain_paragraph`."""
         text = self._read()
         matched = self._find(text, characters)
         show = text.shows[matched[0].key[0]]
-        if not show.upright:
-            return True  # text that is turned is refused where it is set anew
+        limit = _Line(text, self._page, show, _on_first_line(matched, show)).limit
         rest = (self._resolver, self._resolver_cache, self._width_cache)
-        return in_one_piece(text, self._page, matched, show, *rest)
+        return plain_lines(text, self._page, matched, show, limit, *rest)
 
     def over_several_lines(
         self, characters: list[TextCharacter], new_text: str

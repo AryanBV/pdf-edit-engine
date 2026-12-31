@@ -154,18 +154,19 @@ def column_edge(
     return job.edge(matched)
 
 
-def in_one_piece(
+def plain_lines(
     text: PageText,
     page: pikepdf.Page,
     matched: list[Token],
     show: Show,
+    limit: float,
     resolver: FontResolver,
     resolver_cache: FontResolverCache,
     width_cache: GlyphWidthCache,
-) -> bool:
-    """True when each line of the paragraph is one piece of text, all in one font."""
-    job = _Rewrap(text, page, show, math.inf, resolver, resolver_cache, width_cache)
-    return job.in_one_piece(matched)
+) -> list[float] | None:
+    """The baselines of the paragraph; ``None`` unless each line is one piece in one font."""
+    job = _Rewrap(text, page, show, limit, resolver, resolver_cache, width_cache)
+    return job.plain_lines(matched)
 
 
 class _Rewrap:
@@ -191,6 +192,8 @@ class _Rewrap:
         self._space = self._space_width()
         self._justified = False
         self._columns = text.columns(show.height)
+        self._lines_above: list[Row] = []  # of the paragraph, down to the edited one
+        self._setting_anew = False
 
     def run(
         self, matched: list[Token], codes: bytes, dry_run: bool
@@ -224,14 +227,15 @@ class _Rewrap:
         self._paragraph(matched)
         return self._limit
 
-    def in_one_piece(self, matched: list[Token]) -> bool:
-        at, column = self._text.columns_at(matched[0].key, self._em)
-        mine = self._columns[at][column]
-        lines = [mine, *self._neighbours(mine, range(at - 1, -1, -1), up=True)]
-        lines += self._neighbours(mine, range(at + 1, len(self._columns)), up=False)
+    def plain_lines(self, matched: list[Token]) -> list[float] | None:
+        self._setting_anew = True
+        flowing, _ = self._paragraph(matched)
+        lines = [*self._lines_above, *flowing]
         pieces = [{show.index: show for _, show in line.cells} for line in lines]
         fonts = {(show.font, show.size) for piece in pieces for show in piece.values()}
-        return all(len(piece) == 1 for piece in pieces) and len(fonts) == 1
+        if any(len(piece) != 1 for piece in pieces) or len(fonts) != 1:
+            return None
+        return [line.y for line in lines]
 
     # Finding the paragraph ───────────────────────────────────────────
 
@@ -305,22 +309,16 @@ class _Rewrap:
         replaced = {t.key for t in matched}
         flowing = [mine]
         for row in below:
-            before = flowing[-1]
-            flowing.append(row)
-            if any(t.key in replaced for t, _ in row.cells):
-                continue  # the match itself runs on into this line
-            needs = self._right(before.cells) + self._space + self._first_word(row.cells)[1]
-            short = self._right(row.cells) - row.left < _SHORT * (self._limit - row.left)
-            sentence_ends = self._last_letter(before.cells) in _SENTENCE_END
-            if (
-                needs <= self._limit  # it would have fitted: the line was ended on purpose
-                or (short and sentence_ends)  # as likely a line of its own ("Total")
-                or self._starts_point(row)
-                # A capital letter goes on only where the column is known to end here.
-                or (not self._goes_on(row) and needs <= full)
-            ):
-                flowing.pop()
+            # Where the match itself runs on into the next line there is nothing to ask.
+            inside = any(t.key in replaced for t, _ in row.cells)
+            if not inside and self._parted(flowing[-1], row, full):
                 break
+            flowing.append(row)
+        self._lines_above = []
+        for row in above:
+            if self._parted(row, (self._lines_above or flowing)[0], full):
+                break
+            self._lines_above.insert(0, row)
         if len(block) > 1:
             n = next(i for i, row in enumerate(block) if row is flowing[-1])
             leading = block[n - 1].y - block[n].y if n else block[0].y - block[1].y
@@ -351,6 +349,24 @@ class _Rewrap:
             return False
         self._limit = min(self._limit, max(ends) + EPS)
         return True
+
+    def _parted(self, before: Row, row: Row, full: float) -> bool:
+        """True when ``row`` does not go on with what ``before`` says.
+
+        ``full`` is where a line of this paragraph is known to have been full.
+        """
+        if self._setting_anew and self._goes_on(row):
+            return False  # all lines are broken anew, those that ended early as well
+        needs = self._right(before.cells) + self._space + self._first_word(row.cells)[1]
+        short = self._right(row.cells) - row.left < _SHORT * (self._limit - row.left)
+        sentence_ends = self._last_letter(before.cells) in _SENTENCE_END
+        return (
+            needs <= self._limit  # it would have fitted: the line was ended on purpose
+            or (short and sentence_ends)  # as likely a line of its own ("Total")
+            or self._starts_point(row)
+            # A capital letter goes on only where the column is known to end here.
+            or (not self._goes_on(row) and needs <= full)
+        )
 
     def _goes_on(self, row: Row) -> bool:
         """True when the line starts in the middle of a sentence: with a small letter."""
@@ -418,14 +434,18 @@ class _Rewrap:
                 break
             if abs(chain.cells[0][1].height - self._em) > 0.1 * self._em:
                 break
-            indent = (chain.left - last.left if up else last.left - chain.left) / self._em
-            # Only a first line stands further in than the lines below it.
-            first_line = up or last is start
-            if abs(indent) > _SAME_LEFT and not (first_line and 0 < indent <= _MAX_INDENT):
-                break
+            first, second = (chain, last) if up else (last, chain)
+            indent = (first.left - second.left) / self._em
+            if abs(indent) > _SAME_LEFT:
+                # Only a first line stands further in than the lines below it, or
+                # further out. Whether they belong together the text has to say.
+                if abs(indent) > _MAX_INDENT:
+                    break
+                if not (up or last is start or self._setting_anew):
+                    break
             found.append(chain)
             step = distance
-            if up and abs(indent) > _SAME_LEFT:
+            if up and abs(indent) > _SAME_LEFT and not self._setting_anew:
                 break
             last = chain
         return found
