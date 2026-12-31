@@ -256,9 +256,11 @@ class _Rewrap:
         above = self._neighbours(mine, range(at - 1, -1, -1), up=True)
         below = self._neighbours(mine, range(at + 1, len(rows)), up=False)
         if above and below:
-            # One leading per paragraph: a wider step is where it ends.
-            step = above[0].y - mine.y
-            if abs((mine.y - below[0].y) - step) > 0.15 * self._em:
+            # One leading per paragraph: the wider step is where it ends.
+            wider = (above[0].y - mine.y) - (mine.y - below[0].y)
+            if wider > 0.15 * self._em:
+                above = []
+            elif wider < -0.15 * self._em:
                 below = []
         above, below = self._within_cell(mine, above, below)
         block = [*above[::-1], mine, *below]
