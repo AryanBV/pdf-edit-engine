@@ -633,6 +633,7 @@ def _paragraph(lines: list[str], *, below: str = "", rule: bool = False) -> obje
     return stream
 
 
+NARROW = (370.0, 200.0)  # a page on which the lines of FULL and FLOW are full: 40 to 330
 FULL = [
     "The boxes leave the workshop on Monday and",
     "reach the port of Kochi two days later, where",
@@ -653,13 +654,13 @@ FULL = [
 )
 def test_words_flow_from_line_to_line(tmp_path: Path, out: Path, old: str, new: str) -> None:
     source = tmp_path / "in.pdf"
-    build_placed_text_pdf(source, _paragraph(FULL))  # type: ignore[arg-type]
+    build_placed_text_pdf(source, _paragraph(FULL), size=NARROW)  # type: ignore[arg-type]
     assert edit(source, out, old, new) == []
     after = rows(out)
     assert " ".join(after) == "\n".join(FULL).replace(old, new).replace("\n", " ")
     for line in lines_of(out):
         assert line[0].x0 == pytest.approx(40, abs=TOLERANCE)
-        assert line[-1].x1 <= 360 + TOLERANCE
+        assert max(g.x1 for g in line if g.text != " ") <= 330 + TOLERANCE
     ys = [line[0].y for line in lines_of(out)]
     for upper, lower in zip(ys, ys[1:], strict=False):
         assert upper - lower == pytest.approx(18, abs=TOLERANCE)
@@ -690,7 +691,7 @@ def test_colours_and_line_distance_survive_a_full_line(
         return "".join(g.text for g in glyphs(path) if g.colour == (1, 0, 0) and g.text != " ")
 
     source = tmp_path / "in.pdf"
-    build_placed_text_pdf(source, stream)
+    build_placed_text_pdf(source, stream, size=NARROW)
     assert red(source) == "MondayKochi"
     assert edit(source, out, "workshop", "warehouse by the river") == []
     assert red(out) == "MondayKochi"
@@ -721,7 +722,7 @@ def test_of_equal_words_the_chosen_one_is_replaced(
         )
 
     source = tmp_path / "in.pdf"
-    build_placed_text_pdf(source, stream)
+    build_placed_text_pdf(source, stream, size=NARROW)
     result = replace(str(source), find(str(source), "agent")[which], "careful agent", str(out))
     assert result.success
     before, _, after = " ".join(words).partition("agent")
@@ -749,7 +750,7 @@ def test_an_underline_on_a_plain_page_moves_with_its_word(tmp_path: Path, out: P
         return " ".join([*ops, f"{left:.3f} 153 {font.advance('Kochi', 12):.3f} 0.8 re f"])
 
     source = tmp_path / "in.pdf"
-    build_placed_text_pdf(source, stream)
+    build_placed_text_pdf(source, stream, size=NARROW)
     assert edit(source, out, "workshop", "warehouse by the river") == []
     word = span(line_of(out, "Kochi"), "Kochi")
     rects = [r for page in extract_pages(str(out)) for r in page if isinstance(r, LTRect)]
@@ -777,6 +778,14 @@ def test_a_line_in_several_pieces_is_not_set_anew(tmp_path: Path, out: Path, bel
     assert kinds == ["kerning_compressed"]
     assert len(rows(out)) == len(rows(source))
     unchanged_except(source, out, "signs for them")
+
+
+def test_a_short_word_alone_on_the_last_line_is_reported(tmp_path: Path, out: Path) -> None:
+    source = tmp_path / "in.pdf"
+    lines = [FULL[0], "reach the port of Kochi two days later, how it is"]
+    build_placed_text_pdf(source, _paragraph(lines), size=NARROW)  # type: ignore[arg-type]
+    assert edit(source, out, "Kochi", "Kochi by") == ["line_break_quality_degraded"]
+    assert rows(out)[-1] == "is"
 
 
 def test_no_new_line_where_there_is_no_room_for_one(tmp_path: Path, out: Path) -> None:
@@ -960,13 +969,13 @@ def test_a_name_that_runs_over_two_lines_of_its_cell_does(tmp_path: Path, out: P
 LEFT = [
     "The boxes leave the workshop",
     "on Monday and reach the port",
-    "two days later, where the",
+    "two days later. There the",
     "agent signs for them.",
 ]
 RIGHT = [
     "Every parcel carries a label",
     "with the name of the buyer",
-    "and its weight, so nobody",
+    "and its weight. So nobody",
     "opens it on the way.",
 ]
 
@@ -983,6 +992,189 @@ def test_two_columns_of_text_wrap_each_in_its_own(tmp_path: Path, out: Path) -> 
     assert max(line[-1].x1 for line in left) < 240
     flowed = "".join(text(line) for line in left).replace(" ", "")
     assert flowed == "".join(LEFT).replace("Monday", "Monday morning").replace(" ", "")
+
+
+SETTINGS = [
+    ("maximum number of retries", "how often the client tries again"),
+    ("size of the connection pool", "open connections kept for later"),
+    ("log file", "where all messages are written"),
+    ("level", "which messages go to the log file"),
+]
+
+
+@pytest.mark.parametrize("rules", [True, False])
+def test_the_rows_of_a_table_with_wide_cells_do_not_run_together(
+    tmp_path: Path, out: Path, rules: bool
+) -> None:
+    """Two columns of small letters, as wide as text. The widest cell fills its column."""
+
+    def stream(font: EmbeddedFont) -> str:
+        wide = max(font.advance(name, 12) for name, _ in SETTINGS)
+        items, ops = [], []
+        for n, (name, meaning) in enumerate(SETTINGS):
+            y = 170.0 - 15 * n
+            items += [(name, 40.0, y, "left"), (meaning, 40 + wide + 12, y, "left")]
+            ops.append(f"36 {y - 4.2} 400 0.5 re f" if rules else "")
+        return " ".join([_placed(items)(font), *ops])  # type: ignore[operator]
+
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, stream, size=(480, 200))
+    edit(source, out, "connection pool", "shared connection pool")
+    assert "size of the shared connection pool" in text(line_of(out, "shared"))
+    unchanged_except(source, out, "connection pool")
+
+
+@pytest.mark.parametrize("below", ["and the paper goes home by post", "and Total"])
+def test_a_rule_between_two_lines_parts_them(tmp_path: Path, out: Path, below: str) -> None:
+    source = tmp_path / "in.pdf"
+    lines = [(FLOW[0], 0.0, 12.0), (below, 15.0, 12.0)]
+    build_placed_text_pdf(source, _lines(lines, "38 174.6 330 0.5 re f"), size=NARROW)  # type: ignore[arg-type]
+    edit(source, out, "Monday", "Monday morning")
+    assert rows(out)[1] == below
+
+
+MENU = [
+    "roasted pumpkin soup with ginger and cream",
+    "grilled aubergine with tahini and fresh mint",
+    "slow cooked lamb with apricots and almonds",
+    "baked figs with honey and salted pistachio",
+    "warm bread with olive oil and rice crackers",
+]
+
+
+@pytest.mark.parametrize("verb", ["replace", "replace_all"])
+def test_a_menu_in_small_letters_is_not_a_paragraph(tmp_path: Path, out: Path, verb: str) -> None:
+    """Five lines of nearly the same length say nothing about where a column ends."""
+    source = tmp_path / "in.pdf"
+    build_placed_text_pdf(source, _stacked(MENU), size=(595, 200))  # type: ignore[arg-type]
+    if verb == "replace":
+        assert edit(source, out, "pumpkin", "sweet pumpkin") == []
+    else:
+        assert all(
+            r.success for r in replace_all(str(source), "pumpkin", "sweet pumpkin", str(out))
+        )
+    assert rows(out) == [line.replace("pumpkin", "sweet pumpkin") for line in MENU]
+
+
+def test_lines_of_equal_length_are_not_justified_by_that(tmp_path: Path, out: Path) -> None:
+    """The same words in another order, so the lines end at the same place. Justified lines
+    differ in the width of their spaces."""
+    source = tmp_path / "in.pdf"
+    lines = [
+        "warm bread with roasted pumpkin and honey",
+        "roasted pumpkin with warm bread and honey",
+        "honey and pumpkin with warm roasted bread",
+        "pumpkin and roasted bread with warm honey",
+    ]
+    build_placed_text_pdf(source, _stacked(lines), size=(595, 200))  # type: ignore[arg-type]
+    edit(source, out, "pumpkin", "sweet pumpkin")
+    assert rows(out) == [lines[0].replace("pumpkin", "sweet pumpkin"), *lines[1:]]
+
+
+def test_text_from_right_to_left_keeps_its_lines(tmp_path: Path, out: Path) -> None:
+    """The glyphs stand in the order they are seen in, so such a line ends on its left.
+    Carried over from the right end, the first words of the line went astray."""
+    plain, source = tmp_path / "plain.pdf", tmp_path / "in.pdf"
+    lines = [
+        "yadnoM no pohskrow eht evael sexob eht",
+        "retal syad owt trop eht hcaer yeht dna",
+        "repap eht sngis tnega nwo ruo ereht",
+        "retal kaerb ro kael yam taht sexob on",
+    ]
+
+    def stream(font: EmbeddedFont) -> str:
+        ops = []
+        for n, words in enumerate(line.split() for line in lines):
+            wide = sum(font.advance(w, 12) for w in words)
+            gap = (250 - wide) / (len(words) - 1)
+            at = 360 - wide - gap * (len(words) - 1)
+            for word in words:
+                place = f"{2 * at:.3f} {340 - 30 * n}"
+                ops.append(f"BT /F1 24 Tf 1 0 0 1 {place} Tm {show(font, word)} ET")
+                at += font.advance(word, 12) + gap
+        return f"q 0.5 0 0 0.5 0 0 cm {' '.join(ops)} Q"
+
+    build_placed_text_pdf(plain, stream)
+    with pikepdf.open(plain) as pdf:
+        type0 = pdf.pages[0]["/Resources"]["/Font"]["/F1"]
+        table = type0["/ToUnicode"].read_bytes().decode("latin-1")
+        for n, letter in enumerate("abcdefghijklmnopqrstuvwxyz"):  # as Hebrew ones
+            table = table.replace(f"<{ord(letter):04X}>\n", f"<{0x5D0 + n:04X}>\n")
+        type0["/ToUnicode"] = pdf.make_stream(table.encode("latin-1"))
+        pdf.save(source)
+    before = [text(line) for line in lines_of(source)]
+    boxes = before[0][-8:-3]
+    assert edit(source, out, boxes, f"{boxes} {before[0][:6]}") == []
+    assert [text(line) for line in lines_of(out)][1:] == before[1:]
+    assert line_of(out, boxes)[-1].x1 == pytest.approx(360, abs=TOLERANCE)  # where it starts
+
+
+def test_a_line_with_a_word_from_right_to_left_is_not_carried_over(
+    tmp_path: Path, out: Path
+) -> None:
+    """Which end of the Hebrew word comes first depends on where the line breaks."""
+    plain, source = tmp_path / "plain.pdf", tmp_path / "in.pdf"
+    build_placed_text_pdf(plain, _paragraph(FULL), size=NARROW)  # type: ignore[arg-type]
+    with pikepdf.open(plain) as pdf:
+        type0 = pdf.pages[0]["/Resources"]["/Font"]["/F1"]
+        table = type0["/ToUnicode"].read_bytes().decode("latin-1")
+        for n, letter in enumerate("bx"):  # both in "boxes"
+            table = table.replace(f"<{ord(letter):04X}>\n", f"<{0x5D0 + n:04X}>\n")
+        type0["/ToUnicode"] = pdf.make_stream(table.encode("latin-1"))
+        pdf.save(source)
+    assert edit(plain, out, "Monday", "Monday morning") == []
+    assert len({*rows(out)[1:]} & {*FULL[1:]}) < 2  # the same page without Hebrew is
+    edit(source, out, "Monday", "Monday morning")
+    assert rows(out)[1:] == FULL[1:]
+
+
+def test_empty_cells_do_not_make_a_sentence_of_the_row(tmp_path: Path, out: Path) -> None:
+    """A table without padding whose rows have not all the same cells."""
+    source = tmp_path / "in.pdf"
+    stock = [
+        ("Cotton towels, white", "Kochi", "1,200"),
+        ("Porcelain cups", "", "80"),
+        ("Plates", "Pune", ""),
+        ("", "Agra", "7"),
+    ]
+
+    def stream(font: EmbeddedFont) -> str:
+        x, items = 40.0, []
+        for k, align in enumerate(("left", "center", "right")):
+            wide = max(font.advance(row[k], 12) for row in stock)
+            edge = x + {"left": 0.0, "center": wide / 2, "right": wide}[align]
+            items += [
+                (row[k], edge, 160.0 - 16 * n, align) for n, row in enumerate(stock) if row[k]
+            ]
+            x += wide + 3
+        return _placed(items)(font)  # type: ignore[operator]
+
+    build_placed_text_pdf(source, stream)
+    for old, new in (("towels, white", "towels"), ("white", "white or blue"), ("Kochi", "Goa")):
+        edit(source, out, old, new)
+        for cell in (c for c in stock[0] if old not in c):
+            now, was = (span(line_of(p, cell), cell) for p in (out, source))
+            assert now == pytest.approx(was, abs=TOLERANCE)
+
+
+@pytest.mark.parametrize("verb", ["replace_all", "batch_replace"])
+def test_a_short_last_line_is_remembered(tmp_path: Path, out: Path, verb: str) -> None:
+    """The last line is edited first and becomes a full one. It still ends a paragraph."""
+    source = tmp_path / "in.pdf"
+    lines = [
+        "the seller sends the goods by road on the day",
+        "of the order. They reach the port of Kochi and",
+        "the seller pays in port",
+        "Payment: half with the order",
+    ]
+    build_placed_text_pdf(source, _stacked(lines))  # type: ignore[arg-type]
+    if verb == "replace_all":
+        results = replace_all(str(source), "seller", "seller Clay Works Kochi", str(out))
+    else:
+        edits = [Edit("pays", "Clay Works Kochi pays"), Edit("sends", "Clay Works Kochi sends")]
+        results = batch_replace(str(source), edits, str(out))
+    assert all(r.success for r in results)
+    assert rows(out)[-1] == lines[-1]
 
 
 @pytest.mark.parametrize(
@@ -1105,7 +1297,7 @@ def test_a_paragraph_ends_where_the_setting_changes(
     source = tmp_path / "in.pdf"
     full = "the agent signs for them and sends the paper"
     lines = [(FLOW[0], 0.0, 12.0), (FLOW[1], 15.0, 12.0), (full, 15.0, 12.0), below]
-    build_placed_text_pdf(source, _lines(lines))  # type: ignore[arg-type]
+    build_placed_text_pdf(source, _lines(lines), size=NARROW)  # type: ignore[arg-type]
     for old, new in (("agent", "Kochi agent"), ("Monday", "Monday morning")):
         edit(source, out, old, new)
         assert rows(out)[-1] == below[0]
@@ -1121,12 +1313,12 @@ def test_a_hanging_indent_is_kept(tmp_path: Path, out: Path) -> None:
         ("the agent signs for them.", 55.0, 140.0, "left"),
         ("5. the price stays the same.", 40.0, 125.0, "left"),
     ]
-    build_placed_text_pdf(source, _placed(lines))  # type: ignore[arg-type]
+    build_placed_text_pdf(source, _placed(lines), size=(374, 200))  # type: ignore[arg-type]
     for old, new in (("Monday", "Monday morning"), ("Kochi", "Thiruvananthapuram")):
         assert edit(source, out, old, new) == []
         assert " ".join(rows(out)) == " ".join(line[0] for line in lines).replace(old, new)
         assert [line[0].x0 for line in lines_of(out)] == pytest.approx([40, 55, 55, 40], abs=0.05)
-        assert max(line[-1].x1 for line in lines_of(out)) <= 360
+        assert max(g.x1 for line in lines_of(out) for g in line if g.text != " ") <= 334.1
 
 
 def test_a_heading_right_above_says_nothing_about_the_column(tmp_path: Path, out: Path) -> None:
@@ -1135,8 +1327,8 @@ def test_a_heading_right_above_says_nothing_about_the_column(tmp_path: Path, out
     lines = [
         ("How we send the boxes from the workshop to you", 0.0, 12.0),
         ("the boxes leave the workshop on Monday", 22.0, 12.0),
-        ("and reach the port of Kochi two days later", 15.0, 12.0),
-        ("where the agent signs for them.", 15.0, 12.0),
+        ("and reach the port of Kochi. Two days later", 15.0, 12.0),
+        ("the agent signs for them.", 15.0, 12.0),
     ]
     build_placed_text_pdf(source, _lines(lines))  # type: ignore[arg-type]
     assert edit(source, out, "Monday", "the first Monday") == []
@@ -1202,7 +1394,7 @@ def test_text_stays_inside_its_clip(tmp_path: Path, out: Path) -> None:
 def test_a_link_is_not_broken_over_two_lines(tmp_path: Path, out: Path) -> None:
     source, plain = tmp_path / "in.pdf", tmp_path / "plain.pdf"
     lines = [(w, 15.0 if n else 0.0, 12.0) for n, w in enumerate(FLOW)]
-    build_placed_text_pdf(plain, _lines(lines))  # type: ignore[arg-type]
+    build_placed_text_pdf(plain, _lines(lines), size=NARROW)  # type: ignore[arg-type]
     first = line_of(plain, "Monday")
     left, right = span(first, "Monday and")
     with pikepdf.open(plain) as pdf:
@@ -1231,7 +1423,7 @@ def test_a_line_distance_set_by_an_edited_line_stays(tmp_path: Path, out: Path) 
         )
 
     source = tmp_path / "in.pdf"
-    build_placed_text_pdf(source, stream)
+    build_placed_text_pdf(source, stream, size=NARROW)
     # Long enough for "reach" to move two lines down, and "Monday" only one.
     new = "large warehouse on the other side of the river early in the morning"
     assert edit(source, out, "workshop", new) == []
@@ -1564,7 +1756,7 @@ def test_a_justified_paragraph_stays_justified(tmp_path: Path, out: Path) -> Non
         return f"q 0.5 0 0 0.5 0 0 cm {' '.join(ops)} Q"
 
     source = tmp_path / "in.pdf"
-    build_placed_text_pdf(source, stream)
+    build_placed_text_pdf(source, stream, size=(440, 200))  # wider than the text
     assert edit(source, out, "Monday", "Monday morning") == []
     after = lines_of(out)
     assert len(after) == 4

@@ -3,7 +3,9 @@
 ## Text editing
 
 - Cross-paragraph reflow is not supported — text reflows within a single paragraph only
-- Words are carried over to the next line only when the text shows that both lines are one paragraph: the next line starts with a small letter, or the lines around it prove where the column ends. A paragraph whose lines all start with capital letters is not recognised, and its line is set tighter instead
+- Words are carried over to the next line only when the page shows that both lines are one paragraph: the line reaches the margin, the next column or a frame, and the next one goes on in small letters. In a column narrower than that the paragraph is recognised when it is justified or a sentence ends inside one of its lines. Otherwise the line gets longer, or is set tighter when there is no room
+- Hebrew and Arabic lines grow to the left; their words are not carried over to the next line
+- `dry_run` of `replace_all` and `batch_replace` does not try `reflow_paragraph`, so it can report `kerning_compressed` where the real run sets a paragraph anew
 - When a paragraph has no free line below it and stands on a page that is neither scaled nor shifted (reportlab), it can still go through `reflow_paragraph`, which sets it anew; only when all its lines are in one font
 - `replace_block` and `insert_text_block` refuse pages that are scaled, flipped or shifted, files printed by Chrome included (`rotated_text_unsupported`, no output written); use `replace` there. `delete_block` works on them but leaves the gap open (`positioning_adjustment_skipped`)
 - Lines get no shorter: when the new text is shorter, the words of the next line are not pulled up, and a justified line ends early
@@ -11,6 +13,7 @@
 - A match that runs over several columns is refused when its new text cannot be shared among them word for word
 - Tested with real files from Chrome and Word; the ways LibreOffice, LaTeX and macOS write text are tested with hand-built pages only
 - When a paragraph is full to its last line and other text stands right below it, the edited line is set tighter instead (`kerning_compressed`)
+- Words that are parted only by a distance inside one operator, as LaTeX writes them, read as one: `get_text` gives `"Kochinights"`, `find("Kochi nights")` finds nothing and `find("in")` finds the "i" and the "n" of two words
 - A phrase that runs over a line end is found only with the line break in it (`"first\nsecond"`)
 - Text inside Form XObjects (reusable content streams) is not found or edited
 - Justified text may lose justification after `reflow_paragraph` (replaced with left-aligned)

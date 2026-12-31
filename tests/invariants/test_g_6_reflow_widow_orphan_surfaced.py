@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pikepdf
 
@@ -40,6 +41,9 @@ from pdf_edit_engine.reflow import (
     _measure_word,
     find_paragraph_for_match,
 )
+
+if TYPE_CHECKING:
+    import pytest
 
 # tests/ is on sys.path via conftest; corpus_builders is a package under it.
 _TESTS_DIR = Path(__file__).resolve().parent.parent
@@ -82,12 +86,17 @@ def _calibrate_widow_text(pdf_path: Path) -> str:
         return build_widow_replacement(para.paragraph_width, measure, space_w)
 
 
-def test_inv_g_6_reflow_widow_surfaces_degradation(tmp_path: Path) -> None:
+def test_inv_g_6_reflow_widow_surfaces_degradation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A widow-producing reflow emits a typed line_break_quality_degraded event.
 
     Regression guard — fails on the pre-E.4 behaviour (success=True, no
-    widow event surfaced).
+    widow event surfaced). The text is measured for the lines ``reflow_paragraph``
+    makes, so that has to make them; ``test_placement.py`` has the other way.
     """
+    monkeypatch.setattr("pdf_edit_engine.surgeon.can_carry_over", lambda *args: False)
+    monkeypatch.setattr("pdf_edit_engine.surgeon._is_paragraph", lambda *args: True)
     src = tmp_path / "reflow_quality.pdf"
     build_reflow_quality_pdf(src)
     widow_text = _calibrate_widow_text(src)
