@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING
 
+import pikepdf
 import pytest
 
 reportlab = pytest.importorskip("reportlab")
@@ -105,6 +106,33 @@ class TestPerformance:
         successful = sum(1 for r in results if r.success)
         assert elapsed < 60.0, f"50 batch replacements took {elapsed:.1f}s (limit: 60s)"
         print(f"\n  batch 50 edits: {elapsed:.1f}s, {successful}/50 successful")
+
+    @pytest.mark.parametrize("shape", ["pieces", "rules"])
+    def test_a_small_file_does_not_keep_an_edit_busy(self, shape: str) -> None:
+        """Compressed, these pages are about a kilobyte. Each took most of a minute."""
+        shown = ["BT /F1 12 Tf 72 700 Td (Hello brave world today) Tj ET"]
+        if shape == "pieces":  # of a table whose columns stand at no common place
+            shown.append(f"BT /F1 12 Tf 72 720 Td ({'a b ' * 1250}) Tj ET")
+            row = "(i)-150" * 1000
+            shown += [
+                f"BT /F1 12 Tf {72 + 0.37 * n:.2f} {686 - 7 * n} Td [{row}] TJ ET"
+                for n in range(10)
+            ]
+        else:
+            shown += ["72 698 100 1 re f"] * 20000
+        source = str(self.tmp_path / f"{shape}.pdf")
+        with pikepdf.new() as pdf:
+            pdf.add_blank_page(page_size=(612, 792))
+            page = pdf.pages[0]
+            page.Contents = pdf.make_stream("\n".join(shown).encode())
+            font = pikepdf.Object.parse(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+            page.obj["/Resources"] = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font))
+            pdf.save(source)
+        match = find(source, "brave")[0]
+        start = time.perf_counter()
+        assert replace(source, match, "courageous", str(self.tmp_path / "out.pdf")).success
+        elapsed = time.perf_counter() - start
+        assert elapsed < 20.0, f"one word took {elapsed:.1f}s (limit: 20s)"
 
 
 @pytest.mark.benchmark

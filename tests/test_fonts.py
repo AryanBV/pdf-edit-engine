@@ -968,6 +968,21 @@ class TestInjectedGlyphHasItsShape:
         after = {n: embedded["glyf"][n].numberOfContours for n in untouched}
         assert after == untouched
 
+    @pytest.mark.parametrize("data", [b"\xff" * 40, b"\xff\xff" + bytes(8) + b"\x00\x23\xff\xff"])
+    def test_a_damaged_glyph_is_a_damaged_font(self, data: bytes) -> None:
+        """Rubbish where an outline should be is refused, not a crash."""
+        from fontTools.ttLib.tables._g_l_y_f import Glyph
+
+        from pdf_edit_engine.fonts import _inject_glyph_in_place, _is_drawn
+
+        embedded, system = self._subset("abce€")
+        for name in ("a", "e"):
+            embedded["glyf"].glyphs[name] = Glyph(data)
+        with pytest.raises(FontNotFoundError):
+            _is_drawn(embedded, "a", "a")
+        with pytest.raises(FontNotFoundError):  # "é" is built from the damaged "e"
+            _inject_glyph_in_place(embedded, system, "é")
+
     def test_a_hostile_font_does_not_keep_it_busy(self) -> None:
         """Parts that contain each other, or double at every step for 60 steps."""
         import time

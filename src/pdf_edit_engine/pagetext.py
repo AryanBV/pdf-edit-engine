@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 import unicodedata
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -61,6 +62,8 @@ _ON_WORDS = frozenset({"/Link", "/Highlight", "/Underline", "/StrikeOut", "/Squi
 _HIDDEN = 2 | 32  # annotation flags: hidden, no view
 
 EPS = 0.005  # points; below this a correction is noise
+_FAR = 1e9  # points; no page reaches that far, but a damaged number does
+_FLAT = 1e-9  # what a matrix scales by when it leaves nothing to see
 
 
 class Instruction:
@@ -70,11 +73,12 @@ class Instruction:
     costs more than everything done with them.
     """
 
-    __slots__ = ("_pieces", "last_read", "name", "operands", "operator")
+    __slots__ = ("_pieces", "last_read", "name", "operands", "operator", "source")
 
-    def __init__(self, operands: list[Any], operator: Any) -> None:
+    def __init__(self, operands: list[Any], operator: Any, source: Any = None) -> None:
         self.operands = operands
         self.operator = operator
+        self.source = source  # what pikepdf read, to be written back digit for digit
         self.name = str(operator)
         self._pieces: list[bytes | float] | None = None
         # The text state it was last read under, with what it showed then.
@@ -102,7 +106,7 @@ def _piece(item: Any) -> bytes | float | None:
 
 def instructions(ops: _Ops) -> _Ops:
     """Parsed instructions of a page in the form this module reads fastest."""
-    return [Instruction(list(inst.operands), inst.operator) for inst in ops]
+    return [Instruction(list(inst.operands), inst.operator, inst) for inst in ops]
 
 
 class Bundle(list[Any]):
@@ -131,8 +135,12 @@ def expand(ops: _Ops) -> _Ops:
     flat: _Ops = []
     for slot in ops:
         for inst in slot if isinstance(slot, Bundle) else [slot]:
-            known = isinstance(inst, Instruction)
-            flat.append((inst.operands, inst.operator) if known else inst)
+            if not isinstance(inst, Instruction):
+                flat.append(inst)
+            elif inst.source is not None:
+                flat.append(inst.source)
+            else:
+                flat.append((inst.operands, inst.operator))
     return flat
 
 
@@ -182,14 +190,40 @@ def _ahead(linear: Linear, size: float) -> Vec:
     """The way text runs on the page, as a vector of length 1.
 
     A negative font size turns it round. Some files write one, together with a
-    matrix that turns the page round as well.
+    matrix that turns the page round as well. Text pressed to nothing runs nowhere.
     """
     length = math.copysign(math.hypot(linear[0], linear[1]), size)
-    return (linear[0] / length, linear[1] / length)
+    return (linear[0] / length, linear[1] / length) if length else ZERO
 
 
 def _is_upright(ahead: Vec) -> bool:
     return ahead[0] > 0 and abs(ahead[1]) <= 1e-3
+
+
+# ── What a damaged file may hold ──────────────────────────────────────
+
+
+def _in_reach(*values: float) -> bool:
+    """False for a number no page has, and for what comes of calculating with one."""
+    return all(abs(value) < _FAR for value in values)
+
+
+def _numbers(values: Any) -> list[float] | None:
+    """The numbers of an array; ``None`` when it holds anything else."""
+    try:
+        found = [float(value) for value in values]
+    except (TypeError, ValueError):
+        return None
+    return found if _in_reach(*found) else None
+
+
+def sheet(page: pikepdf.Page) -> list[float]:
+    """Left, bottom, right and top edge of what is seen of the page."""
+    for box in (page.cropbox, page.mediabox):
+        edges = _numbers(box)
+        if edges is not None and len(edges) == 4:
+            return edges
+    return [0.0, 0.0, 612.0, 792.0]
 
 
 # ── Reading the page ──────────────────────────────────────────────────
@@ -387,8 +421,10 @@ def read_page(
         if op in _PATH:
             if not path:
                 path_start = i
-            text.paths[i] = tracker.ctm
-            path.extend(_path_points(op, _operands(inst), tracker.ctm))
+            points = _path_points(op, _operands(inst), tracker.ctm)
+            if _in_reach(*(v for point in points for v in point)):
+                text.paths[i] = tracker.ctm
+            path.extend(points)
             continue
         if op in ("W", "W*"):
             clipping = True
@@ -398,7 +434,7 @@ def read_page(
                 xs, ys = [p[0] for p in path], [p[1] for p in path]
                 if clipping:
                     clip = (min(clip[0], max(xs)), max(clip[1], min(ys)))
-                if op != "n":
+                if op != "n" and _in_reach(*xs, *ys):
                     box = Drawn(min(xs), min(ys), max(xs), max(ys), path_start, i)
                     text.drawn.append(box)
             path, clipping = [], False
@@ -409,7 +445,8 @@ def read_page(
             a, b, c, d, e, f = tracker.ctm
             xs = [x * a + y * c + e for x, y in corners]
             ys = [x * b + y * d + f for x, y in corners]
-            text.drawn.append(Drawn(min(xs), min(ys), max(xs), max(ys), i, i))
+            if _in_reach(*xs, *ys):
+                text.drawn.append(Drawn(min(xs), min(ys), max(xs), max(ys), i, i))
             continue
         if op == "q":
             clips.append(clip)
@@ -454,9 +491,9 @@ def _read_show(
     fonts: _Fonts,
     clip: tuple[float, float],
 ) -> Show | None:
-    """Read one show operator; ``None`` when its font cannot be read."""
+    """Read one show operator; ``None`` when nobody can say what it shows, or where."""
     operands = _operands(inst)
-    if op == '"':
+    if op == '"' and len(operands) == 3:
         tracker.process_operator("Tw", operands[0:1])
         tracker.process_operator("Tc", operands[1:2])
     if op in _NEXT_LINE_SHOW:
@@ -480,6 +517,9 @@ def _read_show(
         _, show, gone = inst.last_read
         tracker.advance_by(gone)
         return show
+    spacing = (char_spacing, word_spacing, size * scaling)
+    if not _in_reach(x, y, *line, *linear, a * d - b * c, size, scaling, *spacing):
+        return None
     show = Show(
         index=index,
         linear=linear,
@@ -529,6 +569,8 @@ def _read_show(
                 )
             )
             gone += tx
+    if not _in_reach(gone, *(v for t in tokens for v in (t.x, t.y, t.width, *t.advance))):
+        return None
     tracker.advance_by(gone)
     inst.last_read = (state, show, gone)
     return show
@@ -694,6 +736,8 @@ def _with_drops(show: Show, change: Change) -> Iterator[tuple[Token, bool]]:
 def _shift_move(inst: Any, op: str, by: Vec, linear: Linear, user: Linear) -> list[Any]:
     """The positioning instruction ``inst``, moved by ``by`` on the page."""
     operands = list(_operands(inst))
+    if op in ("Tm", "Td", "TD") and _numbers(operands) is None:
+        return [inst]  # it leads nowhere, wherever it starts
     if op == "Tm":
         x, y = _solve(user, by)
         operands[4] = _number(float(operands[4]) + x)
@@ -876,8 +920,10 @@ _Shift = Callable[[float], float]
 
 def can_move(text: PageText, box: Drawn) -> bool:
     """True for a path whose own coordinates run along the page's; never for a picture."""
-    frames = [text.paths[i] for i in range(box.first, box.last) if i in text.paths]
-    return bool(frames) and all(abs(m[1]) < 1e-6 and abs(m[2]) < 1e-6 and m[0] > 0 for m in frames)
+    frames = [text.paths[i] for i in _own_paths(text, box)]
+    return bool(frames) and all(
+        abs(m[1]) < 1e-6 and abs(m[2]) < 1e-6 and m[0] > _FLAT and abs(m[3]) > _FLAT for m in frames
+    )
 
 
 def _own_paths(text: PageText, box: Drawn) -> Iterator[int]:
@@ -961,9 +1007,8 @@ def shift_link(link: Any, fx: _Shift, fy: _Shift) -> None:
     """Move the clickable area of a link."""
     x0, y0, x1, y1 = (float(v) for v in link["/Rect"])
     link["/Rect"] = pikepdf.Array([fx(x0), fy(y0), fx(x1), fy(y1)])
-    quads = link.get("/QuadPoints")
-    if quads is not None:
-        points = [float(v) for v in quads]
+    points = _numbers(link.get("/QuadPoints"))
+    if points is not None:
         points[0::2] = [fx(x) for x in points[0::2]]
         points[1::2] = [fy(y) for y in points[1::2]]
         link["/QuadPoints"] = pikepdf.Array(points)
@@ -985,7 +1030,7 @@ def notes(page: pikepdf.Page) -> list[Drawn]:
         link_box(a)
         for a in _annotations(page)
         if str(a.get("/Subtype")) not in _ON_WORDS | {"/Popup", "/Text"}
-        and not int(a.get("/F", 0)) & _HIDDEN
+        and not int((_numbers([a.get("/F", 0)]) or [0])[0]) & _HIDDEN
     ]
 
 
@@ -994,14 +1039,8 @@ def _annotations(page: pikepdf.Page) -> list[Any]:
     annots = page.get("/Annots")
     if not isinstance(annots, pikepdf.Array):
         return []
-    return [a for a in annots if isinstance(a, pikepdf.Dictionary) and _has_rect(a)]
-
-
-def _has_rect(annotation: Any) -> bool:
-    try:
-        return len([float(v) for v in annotation["/Rect"]]) == 4
-    except (KeyError, TypeError, ValueError):
-        return False
+    dictionaries = [a for a in annots if isinstance(a, pikepdf.Dictionary)]
+    return [a for a in dictionaries if len(_numbers(a.get("/Rect")) or []) == 4]
 
 
 # ── Lines and columns ─────────────────────────────────────────────────
@@ -1055,6 +1094,18 @@ def _rows_of(text: PageText, em: float) -> list[Row]:
     return rows
 
 
+def near(ordered: list[float], value: float, by: float) -> int:
+    """How many of the ``ordered`` values are within ``by`` of ``value``."""
+    return bisect_right(ordered, value + by) - bisect_left(ordered, value - by)
+
+
+def _edges(row: list[Row]) -> tuple[list[float], list[float], list[float]]:
+    """Left edges, right edges and (twice the) middles of the pieces of a line, in order."""
+    lefts, rights = [piece.left for piece in row], [piece.right for piece in row]
+    middles = [left + right for left, right in zip(lefts, rights, strict=True)]
+    return sorted(lefts), sorted(rights), sorted(middles)
+
+
 def _columns_of(rows: list[Row], em: float) -> list[list[Row]]:
     """Each line cut into its columns.
 
@@ -1091,14 +1142,15 @@ def _columns_of(rows: list[Row], em: float) -> list[list[Row]]:
         pairs = list(zip(pieces[n], pieces[m], strict=True))[1:]
         return all(abs(a.left - b.left) <= 0.1 or abs(a.right - b.right) <= 0.1 for a, b in pairs)
 
+    edges = [_edges(row) for row in pieces]
+
     def edge_nearby(n: int, piece: Row) -> bool:
+        own = (piece.left, piece.right, piece.left + piece.right)
         for step in (-1, 1):
             m = n + step
             while 0 <= m < len(rows) and abs(rows[n].y - rows[m].y) <= _NEXT_ROW * em:
-                for other in pieces[m]:
-                    left, right = other.left - piece.left, other.right - piece.right
-                    if min(abs(left), abs(right), abs(left + right)) <= 0.1:
-                        return True
+                if any(near(theirs, mine, 0.1) for theirs, mine in zip(edges[m], own, strict=True)):
+                    return True
                 m += step
         return False
 

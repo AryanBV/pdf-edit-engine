@@ -1027,12 +1027,24 @@ def code_zero_is_blank(font_dict: pikepdf.Object) -> bool:
         return False
 
 
+def _glyph(font: TTFont, glyph_name: str) -> Any:
+    """A glyph with its outline.
+
+    Raises:
+        FontNotFoundError: If there is rubbish where the outline should be.
+    """
+    try:
+        return font["glyf"][glyph_name]
+    except (LookupError, TypeError, ValueError) as exc:
+        raise FontNotFoundError(f"the outline of glyph {glyph_name!r} cannot be read") from exc
+
+
 def _is_drawn(font: TTFont, glyph_name: str, ch: str) -> bool:
     """False for a glyph a subset kept by name only, without its outline."""
     if "glyf" not in font or ch.isspace() or not ch.isprintable():
         return True
-    glyf = font["glyf"]
-    return glyph_name in glyf.glyphs and bool(glyf[glyph_name].numberOfContours != 0)
+    present = glyph_name in font["glyf"].glyphs
+    return present and bool(_glyph(font, glyph_name).numberOfContours != 0)
 
 
 def _update_cid_to_gid_map(
@@ -1197,7 +1209,7 @@ def _same_shape(
     known[glyph_name] = False  # a glyph that contains itself is not the same
     if glyph_name not in embedded.getGlyphOrder():
         return False
-    ours, theirs = embedded["glyf"][glyph_name], system["glyf"][glyph_name]
+    ours, theirs = _glyph(embedded, glyph_name), system["glyf"][glyph_name]
     if ours.isComposite() != theirs.isComposite():
         return False
     if theirs.isComposite():

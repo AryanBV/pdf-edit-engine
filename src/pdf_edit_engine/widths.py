@@ -7,6 +7,7 @@ glyph width lookups without code duplication.
 from __future__ import annotations
 
 import logging
+import math
 
 import pikepdf
 
@@ -19,6 +20,8 @@ DEFAULT_WIDTH: float = 600.0
 # ISO 32000-1 table 117: the width of a CID that ``/W`` does not list, when the
 # CIDFont has no ``/DW`` either.
 CID_DEFAULT_WIDTH: float = 1000.0
+
+_LAST_CID = 0xFFFF  # codes are two bytes long; a range that goes on is a damaged one
 
 
 class GlyphWidths(dict[int, float]):
@@ -42,6 +45,15 @@ class GlyphWidths(dict[int, float]):
         return self.get(char_code, self.default)
 
 
+def _default_width(value: object, missing: float) -> float:
+    """``value`` as a width; ``missing`` when the file has no number there."""
+    try:
+        width = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return missing
+    return width if math.isfinite(width) else missing
+
+
 def parse_cid_widths(cid_font: pikepdf.Dictionary) -> GlyphWidths:
     """Parse a CIDFont's /W array and /DW into a CID -> width table.
 
@@ -55,8 +67,7 @@ def parse_cid_widths(cid_font: pikepdf.Dictionary) -> GlyphWidths:
     Returns:
         Table mapping CID integers to widths in font units.
     """
-    dw = cid_font.get("/DW")
-    widths = GlyphWidths(float(dw) if dw is not None else CID_DEFAULT_WIDTH)
+    widths = GlyphWidths(_default_width(cid_font.get("/DW"), CID_DEFAULT_WIDTH))
     if "/W" not in cid_font:
         return widths
     w_array: pikepdf.Array = cid_font["/W"]  # type: ignore[assignment]
@@ -79,7 +90,7 @@ def parse_cid_widths(cid_font: pikepdf.Dictionary) -> GlyphWidths:
                 break
             cid_end = int(next_item)
             width = float(w_items[i + 1])
-            for cid in range(cid_start, cid_end + 1):
+            for cid in range(cid_start, min(cid_end, _LAST_CID) + 1):
                 widths[cid] = width
             i += 2
     return widths
@@ -101,8 +112,8 @@ def parse_simple_widths(font_dict: pikepdf.Dictionary) -> GlyphWidths:
         return _standard_widths(font_dict)
     widths = GlyphWidths()
     descriptor = font_dict.get("/FontDescriptor")
-    if isinstance(descriptor, pikepdf.Dictionary) and "/MissingWidth" in descriptor:
-        widths.default = float(descriptor["/MissingWidth"])
+    if isinstance(descriptor, pikepdf.Dictionary):
+        widths.default = _default_width(descriptor.get("/MissingWidth"), DEFAULT_WIDTH)
     first_char_obj = font_dict.get("/FirstChar")
     first_char = int(first_char_obj) if first_char_obj is not None else 0
     w_arr: pikepdf.Array = font_dict["/Widths"]  # type: ignore[assignment]

@@ -11,6 +11,7 @@ needed.
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
@@ -39,8 +40,10 @@ from pdf_edit_engine.pagetext import (
     instructions,
     link_box,
     links,
+    near,
     read_page,
     right_edge,
+    sheet,
     shift_drawing,
     shift_link,
     without_glyphs,
@@ -49,7 +52,7 @@ from pdf_edit_engine.pagetext import (
 from pdf_edit_engine.rewrap import column_edge, plain_lines, rewrap
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     import pikepdf
 
@@ -120,19 +123,20 @@ def place_text(
         What was done, for the fidelity report.
     """
     edit = _Edit(ops, page, resolver, width_cache, resolver_cache, observed)
-    lines = _split_lines(characters)
-    if len(lines) == 1:
-        parts = share_among_columns(characters, new_text)
-        if parts is None:
-            raise OperatorError("the match runs over several columns")
-        if len(parts) == 1:
-            return edit.on_one_line(*parts[0], rewrap_allowed)
-    elif rewrap_allowed and (whole := edit.over_several_lines(characters, new_text)) is not None:
-        return whole
-    else:
-        parts = list(zip(lines, _split_text(new_text, lines), strict=True))
-    # Last part first: what an edit moves always comes after it.
-    done = [edit.on_one_line(chars, piece, rewrap_allowed=False) for chars, piece in parts[::-1]]
+    with _all_or_nothing(ops, page):
+        lines = _split_lines(characters)
+        if len(lines) == 1:
+            parts = share_among_columns(characters, new_text)
+            if parts is None:
+                raise OperatorError("the match runs over several columns")
+            if len(parts) == 1:
+                return edit.on_one_line(*parts[0], rewrap_allowed)
+        elif rewrap_allowed and (whole := edit.over_several_lines(characters, new_text)):
+            return whole
+        else:
+            parts = list(zip(lines, _split_text(new_text, lines), strict=True))
+        # Last part first: what an edit moves always comes after it.
+        done = [edit.on_one_line(chars, piece, False) for chars, piece in parts[::-1]]
     return Placement(
         old_width=sum(d.old_width for d in done),
         new_width=sum(d.new_width for d in done),
@@ -140,6 +144,25 @@ def place_text(
         rotated=next((d.rotated for d in done if d.rotated is not None), None),
         right=max(d.right for d in done),
     )
+
+
+@contextmanager
+def _all_or_nothing(ops: _Ops, page: pikepdf.Page) -> Iterator[None]:
+    """Put the page back as it was when an edit fails half way.
+
+    Callers go on with the other edits of the page and save it.
+    """
+    before = list(ops)
+    places = [(link, link["/Rect"], link.get("/QuadPoints")) for link in links(page)]
+    try:
+        yield
+    except Exception:
+        ops[:] = before
+        for link, area, quads in places:
+            link["/Rect"] = area
+            if quads is not None:
+                link["/QuadPoints"] = quads
+        raise
 
 
 def share_among_columns(
@@ -231,9 +254,13 @@ def delete_text(
 
     Returns:
         True when the page, read again, shows everything but those characters.
+        If not, ``ops`` is what it was.
     """
-    edit = _Edit(ops, page, resolver, width_cache, resolver_cache, None)
-    return edit.delete(characters)
+    before = list(ops)
+    deleted = _Edit(ops, page, resolver, width_cache, resolver_cache, None).delete(characters)
+    if not deleted:
+        ops[:] = before
+    return deleted
 
 
 def stays_on_its_line(
@@ -575,7 +602,7 @@ class _Edit:
             patch = line.carry_drawings(moved)
         elif abs(growth) > EPS:
             rotated = show.linear
-            if in_place is None and visible > 0:
+            if in_place is None and visible > 0 and old_width > EPS:
                 squeeze = 100.0 * old_width / visible
                 change.tighter = squeeze / 100.0
 
@@ -687,8 +714,9 @@ class _Line:
         # aligned on the right, half when it is centred.
         self.leftwards = self._alignment()
         self._limit = min(self._page_limit(), show.clip_right)
+        tied = {box.first for box in self._tied}
         for box in text.drawn:
-            if self._holds_the_line(box):
+            if box.first not in tied and self._holds_the_line(box):
                 # Keep as much air on the right as the frame has on the left.
                 air = max(CLEARANCE * self._em, min(self._left - box.x0, 2 * self._em))
                 self._limit = min(self._limit, max(self._right, box.x1 - air))
@@ -801,7 +829,7 @@ class _Line:
         area = page_right - page_left
         wide = area > width + self._em and width > 0.5 * area
         others = [
-            column
+            (column.left, column.right)
             for row in self._text.columns(self._em)
             for column in row
             if abs(column.y - self._base) > 0.5 * self._em
@@ -811,25 +839,26 @@ class _Line:
         def same(a: float, b: float) -> bool:
             return abs(a - b) <= _ALIGNED
 
-        lefts = [c for c in others if same(c.left, self._left)]
-        rights = [c for c in others if same(c.right, self._right)]
+        lefts = [left for left, _ in others if same(left, self._left)]
+        rights = sorted(left for left, right in others if same(right, self._right))
         # A column that shares its left edge with two more is set from the left.
-        own_left = [c for c in rights if sum(same(c.left, o.left) for o in others) <= 2]
+        every_left = sorted(left for left, _ in others)
+        own_left = any(near(every_left, left, _ALIGNED) <= 2 for left in rights)
         # Lines of a paragraph that share both edges are justified, whatever the edited
         # one does: its first line starts further in.
-        same_left = max((sum(same(c.left, o.left) for o in rights) for c in rights), default=0)
+        same_left = max((near(rights, left, _ALIGNED) for left in rights), default=0)
         justified = same_left > 1 and 2 * same_left > len(rights) and width > _NUMBER * self._em
         if not wide and not justified and own_left and len(rights) > len(lefts):
             return 1.0
         if lefts or rights:
             return 0.0
         middle = (self._left + self._right) / 2
-        sheet = [float(v) for v in self._page.cropbox]
-        centred = [c for c in others if same((c.left + c.right) / 2, middle)]
+        edges = sheet(self._page)
+        centred = [left for left, right in others if same((left + right) / 2, middle)]
         # A full line of text stands in the middle of the sheet as well.
         indented = self._left - page_left > 2 * self._em
-        short = width < 0.6 * (sheet[2] - sheet[0])
-        on_sheet = same((sheet[0] + sheet[2]) / 2, middle) and (indented or short)
+        short = width < 0.6 * (edges[2] - edges[0])
+        on_sheet = same((edges[0] + edges[2]) / 2, middle) and (indented or short)
         return 0.5 if centred or on_sheet else 0.0
 
     # What is drawn around it ─────────────────────────────────────────
@@ -878,8 +907,7 @@ class _Line:
     def _holds_the_line(self, box: Drawn) -> bool:
         """True for a frame or background the whole line stands in."""
         return (
-            box not in self._tied
-            and box.x0 <= self._left
+            box.x0 <= self._left
             and box.x1 >= self._right
             and box.y0 <= self._base
             and box.y1 >= self._base + 0.6 * self._em
@@ -887,7 +915,7 @@ class _Line:
 
     def _page_limit(self) -> float:
         """Where text may end: as far from the right edge as it starts from the left."""
-        box = [float(v) for v in self._page.cropbox]
+        box = sheet(self._page)
         if self.leftwards == 0.5:  # centred lines say nothing about the margins
             self._left_limit = max(self._left_limit, box[0] + 2 * self._em)
             return box[2] - 2 * self._em
