@@ -538,6 +538,11 @@ class FontResolver:
 
     # ── Public API ──────────────────────────────────────────────────────
 
+    @property
+    def joins_letters(self) -> bool:
+        """True when a single code can stand for several letters, such as "fi"."""
+        return self._max_ligature_len > 1
+
     def decode(self, raw_bytes: bytes) -> str:
         """Convert content stream bytes to a Unicode string.
 

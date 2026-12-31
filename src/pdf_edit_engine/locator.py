@@ -369,7 +369,7 @@ class ContentStreamInterpreter:
                         unicode_char=ch,
                         page_x=x + sub_ci * step * a,
                         page_y=y + sub_ci * step * b,
-                        width=sub_width * font_size * x_scale,
+                        width=abs(sub_width * font_size * x_scale),
                         height=height,
                         font_name=font_name,
                         font_size=font_size,

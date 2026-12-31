@@ -849,7 +849,8 @@ def _parse_existing_tounicode(
         font_dict: The top-level font dictionary (Type0).
 
     Returns:
-        Dict mapping CID (int) to Unicode string.
+        Dict mapping CID (int) to Unicode string. Codes that do not fit in two
+        bytes are left out: no font has them, and room is made up to the last.
     """
     if "/ToUnicode" not in font_dict:
         return {}
@@ -858,7 +859,7 @@ def _parse_existing_tounicode(
     )
     cmap = FileUnicodeMap()
     CMapParser(cmap, io.BytesIO(tu_bytes)).run()
-    return dict(cmap.cid2unichr)
+    return {cid: value for cid, value in cmap.cid2unichr.items() if 0 <= cid <= 0xFFFF}
 
 
 def _append_to_unicode_cmap(
@@ -1018,7 +1019,10 @@ def code_zero_is_blank(font_dict: pikepdf.Object) -> bool:
             return bool(glyph.numberOfContours == 0)
         finally:
             font.close()
-    except (TTLibError, AssertionError, struct.error, OSError, ValueError, LookupError, TypeError):
+    except (
+        *(FontNotFoundError, TTLibError, AssertionError, struct.error, OSError),
+        *(ValueError, LookupError, TypeError, AttributeError),
+    ):
         logger.debug("code_zero_is_blank: font cannot be read", exc_info=True)
         return False
 
@@ -1162,6 +1166,8 @@ def _pad_glyph_order(embedded: TTFont, target_length: int) -> None:
     """
     from fontTools.ttLib.tables._g_l_y_f import Glyph  # type: ignore[import-untyped]
 
+    if target_length > 0xFFFF:
+        raise FontNotFoundError("the font has no room for another glyph")
     current = len(embedded.getGlyphOrder())
     for gid in range(current, target_length):
         placeholder = f"_ary278_pad_{gid:05X}"

@@ -11,6 +11,7 @@ import pikepdf
 import pytest
 
 from pdf_edit_engine.encoding import FontResolverCache
+from pdf_edit_engine.errors import FontNotFoundError
 from pdf_edit_engine.fonts import (
     _get_font_objects,
     _parse_existing_tounicode,
@@ -891,6 +892,21 @@ class TestFontFile2CacheEviction:
 # (test_simple_tier_15_success_via_synthetic_fixture) and probe 5
 # (test_double_extension_no_byte_collision), which exercise the full
 # extension path end-to-end against the real /FontFile2 binary.
+
+
+class TestHostileCodes:
+    def test_a_code_no_font_can_have_is_not_made_room_for(self) -> None:
+        """``/ToUnicode`` may name any number; the glyph table was padded up to it."""
+        from fontTools.ttLib import TTFont  # type: ignore[import-untyped]
+
+        from pdf_edit_engine.fonts import _pad_glyph_order, _parse_existing_tounicode
+
+        pdf = pikepdf.new()
+        table = b"2 beginbfchar\n<7FFFFFFF> <0041>\n<0003> <0042>\nendbfchar\n"
+        font = pikepdf.Dictionary({"/ToUnicode": pdf.make_stream(table)})
+        assert _parse_existing_tounicode(font) == {3: "B"}
+        with pytest.raises(FontNotFoundError):
+            _pad_glyph_order(TTFont(), 0x10001)
 
 
 class TestInjectedGlyphHasItsShape:
