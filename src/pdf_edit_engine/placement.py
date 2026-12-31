@@ -658,7 +658,7 @@ class _Line:
         self._base = matched[0].y
         self._last = max((k[0], k[1] or 0, k[2]) for k in (t.key for t in matched))
         self._matched = {t.key for t in matched}
-        at, column = text.columns_at(matched[0].key, self._em)
+        at, column = text.columns_at(matched[0], self._em)
         columns = text.columns(self._em)[at]
         self._column = columns[column].left  # where its column starts
         self._next_columns = [c.left for c in columns if c.left > self._end - 0.15 * self._em]

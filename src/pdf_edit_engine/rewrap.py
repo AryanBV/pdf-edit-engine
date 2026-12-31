@@ -286,7 +286,7 @@ class _Rewrap:
     def _paragraph(self, matched: list[Token]) -> tuple[list[Row], float]:
         """The lines from the edited one down that its words may flow into, and the leading."""
         rows = self._text.rows(self._em)
-        at, column = self._text.columns_at(matched[0].key, self._em)
+        at, column = self._text.columns_at(matched[0], self._em)
         mine = self._columns[at][column]
         above = self._neighbours(mine, range(at - 1, -1, -1), up=True)
         below = self._neighbours(mine, range(at + 1, len(rows)), up=False)
@@ -380,7 +380,7 @@ class _Rewrap:
         if word[:1] in _BULLETS or _COUNT.fullmatch(word):
             return True
         reach, left = _MARKER * self._em, row.left - EPS
-        at, _ = self._text.columns_at(row.cells[0][0].key, self._em)
+        at, _ = self._text.columns_at(row.cells[0][0], self._em)
         for column in self._columns[at]:
             if column.right <= left and left - column.right <= reach and len(column.cells) <= 4:
                 return True
@@ -401,7 +401,7 @@ class _Rewrap:
         """
         beside: dict[int, bool] = {}  # line of the block: all text beside it is narrow
         for row in (*above, mine, *below):
-            at, own = self._text.columns_at(row.cells[0][0].key, self._em)
+            at, own = self._text.columns_at(row.cells[0][0], self._em)
             others = [c for k, c in enumerate(self._columns[at]) if k != own]
             if others:
                 beside[id(row)] = all(c.right - c.left < _CELL * self._em for c in others)
