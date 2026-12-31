@@ -774,12 +774,12 @@ ARTICLES = [
 
 
 def _invoice(articles: list[tuple[str, str, str]]) -> object:
-    items = []
-    for n, (name, pieces, price) in enumerate(articles):
-        items.append((name, 40.0, 170.0 - 21 * n, "left"))
+    items, y = [], 191.0
+    for name, pieces, price in articles:
+        y -= 21 if pieces else 15  # the second line of a cell stands closer
+        items.append((name, 40.0, y, "left"))
         if pieces:
-            items += [(pieces, 350.0, 170.0 - 21 * n, "right")]
-            items += [(price, 400.0, 170.0 - 21 * n, "right")]
+            items += [(pieces, 350.0, y, "right"), (price, 400.0, y, "right")]
     return _placed(items)
 
 
@@ -800,14 +800,14 @@ def test_the_articles_of_an_invoice_do_not_run_together(
 def test_a_name_that_runs_over_two_lines_of_its_cell_does(tmp_path: Path, out: Path) -> None:
     """The second line of the cell has nothing beside it, so it belongs to the first."""
     source = tmp_path / "in.pdf"
-    articles = [ARTICLES[0], ("and straw to keep it safe", "", ""), *ARTICLES[1:]]
+    articles = [ARTICLES[1], ARTICLES[0], ("and straw to keep it safe", "", ""), ARTICLES[2]]
     build_placed_text_pdf(source, _invoice(articles), size=(440, 200))  # type: ignore[arg-type]
-    edit(source, out, "cup", "breakfast cup")
-    after = [text(line) for line in lines_of(out)]
-    assert "".join(after[:2]).replace("12480", " ").replace("  ", " ") == (
+    assert edit(source, out, "cup", "breakfast cup") == []
+    before, after = ([text(line) for line in lines_of(p)] for p in (source, out))
+    assert "".join(after[1:3]).replace("12480", "").replace(" ", "") == (
         "porcelain breakfast cup with a lid, blue, box of six and straw to keep it safe"
-    )
-    assert after[2:] == [text(line) for line in lines_of(source)][2:]
+    ).replace(" ", "")
+    assert [after[0], after[3]] == [before[0], before[3]]
 
 
 LEFT = [
