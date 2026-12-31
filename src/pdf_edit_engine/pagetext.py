@@ -14,9 +14,11 @@ What to change is decided in ``placement`` and ``rewrap``.
 from __future__ import annotations
 
 import math
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 import pikepdf
@@ -53,6 +55,7 @@ SENTENCE_GAP = 0.8  # text closer than this continues the sentence; further is a
 CLEARANCE = 0.25  # air kept in front of whatever does not move
 _NARROW = 0.1  # the least gap that can part two columns, when the next line has it too
 _NEXT_ROW = 3.0  # rows of a table stand no further apart
+_SPACED = 0.03  # share of space glyphs on a page that parts its words with them
 
 _ON_WORDS = frozenset({"/Link", "/Highlight", "/Underline", "/StrikeOut", "/Squiggly"})
 _HIDDEN = 2 | 32  # annotation flags: hidden, no view
@@ -110,6 +113,17 @@ class Bundle(list[Any]):
     more than one therefore stays in its slot as a ``Bundle`` until the stream
     is written out (:func:`expand`).
     """
+
+
+class PageOps(list[Any]):
+    """The instructions of a page that takes several edits one after the other.
+
+    An edit can fill the last line of a paragraph, and the next one could no
+    longer tell that the paragraph ends there. So the page is kept as it was read
+    before the first edit, with the slot each of its instructions stands in.
+    """
+
+    first: tuple[PageText, list[int]] | None = None
 
 
 def expand(ops: _Ops) -> _Ops:
@@ -193,6 +207,7 @@ class Token:
     width: float  # visible width along the line
     advance: Vec  # how far the cursor moves
     blank: bool = False  # a space: it takes room, but nobody sees where it ends
+    leftwards: bool = False  # a letter of a script that runs from right to left
 
 
 @dataclass(slots=True)
@@ -268,6 +283,8 @@ class PageText:
     moves: dict[int, tuple[Linear, Linear]]  # text to page, user space to page
     paths: dict[int, tuple[float, ...]]  # matrix each path operator runs under
     drawn: list[Drawn]
+    # Before the first edit: that page, its slots, and the slots of this one.
+    earlier: tuple[PageText, list[int], list[int]] | None = None
     _rows: dict[float, list[Row]] = field(default_factory=dict)
     _columns: dict[float, list[list[Row]]] = field(default_factory=dict)
 
@@ -282,6 +299,21 @@ class PageText:
         if em not in self._columns:
             self._columns[em] = _columns_of(self.rows(em), em)
         return self._columns[em]
+
+    def earlier_end(self, glyph: Token, em: float) -> float | None:
+        """Where the line above ended before the first edit, if the glyph began a line then."""
+        if self.earlier is None:
+            return None
+        first, first_slots, slots = self.earlier
+        slot = slots[glyph.key[0]]
+        for upper, lower in pairwise(first.columns(em)):
+            for column in lower:
+                start = column.cells[0][0]
+                if first_slots[start.key[0]] != slot or start.raw != glyph.raw:
+                    continue
+                over = [c for c in upper if c.left < column.right and c.right > column.left]
+                return over[0].right if over else None
+        return None
 
     def columns_at(self, glyph: Token, em: float) -> tuple[int, int]:
         """Row and column the glyph stands in."""
@@ -493,7 +525,7 @@ def _read_show(
                     y + gone * b,
                     abs(width * visible),
                     (tx * a, tx * b),
-                    font.is_blank(glyph),
+                    *font.kind(glyph),
                 )
             )
             gone += tx
@@ -503,22 +535,24 @@ def _read_show(
 
 
 class _Font:
-    """Code length and widths of a font, and which of its codes are spaces."""
+    """Code length and widths of a font, and what kind of letter a code shows."""
 
     def __init__(self, resolver: FontResolver, widths: GlyphWidths) -> None:
         self.byte_width = resolver.byte_width
         self.widths = widths
         self._resolver = resolver
-        self._blank: dict[bytes, bool] = {}
+        self._kinds: dict[bytes, tuple[bool, bool]] = {}
 
-    def is_blank(self, code: bytes) -> bool:
-        known = self._blank.get(code)
+    def kind(self, code: bytes) -> tuple[bool, bool]:
+        """Whether the code shows a space, and whether a letter written right to left."""
+        known = self._kinds.get(code)
         if known is None:
             try:
-                known = self._resolver.decode(code).isspace()
+                letters = self._resolver.decode(code)
             except KeyError:
-                known = False
-            self._blank[code] = known
+                letters = ""
+            leftwards = any(unicodedata.bidirectional(ch) in ("R", "AL") for ch in letters)
+            known = self._kinds[code] = (letters.isspace(), leftwards)
         return known
 
 
@@ -1025,9 +1059,13 @@ def _columns_of(rows: list[Row], em: float) -> list[list[Row]]:
     """Each line cut into its columns.
 
     A gap too wide for a sentence is one between columns. So is a narrow one
-    without a space glyph when the line above or below is cut at the same
-    places: a table in plain HTML has its columns 3 points apart.
+    without a space glyph when a line close by has an edge at the same place: a
+    table in plain HTML has its columns 3 points apart. On a page that has no
+    space glyphs at all (LaTeX) every word would do that sooner or later, so
+    there the next line has to be cut at all the same places.
     """
+    tokens = [token for row in rows for token, _ in row.cells]
+    spaced = sum(token.blank for token in tokens) > _SPACED * len(tokens)
     pieces: list[list[Row]] = []
     wide: list[list[bool]] = []  # the gap in front of each piece
     for row in rows:
@@ -1053,9 +1091,24 @@ def _columns_of(rows: list[Row], em: float) -> list[list[Row]]:
         pairs = list(zip(pieces[n], pieces[m], strict=True))[1:]
         return all(abs(a.left - b.left) <= 0.1 or abs(a.right - b.right) <= 0.1 for a, b in pairs)
 
+    def edge_nearby(n: int, piece: Row) -> bool:
+        for step in (-1, 1):
+            m = n + step
+            while 0 <= m < len(rows) and abs(rows[n].y - rows[m].y) <= _NEXT_ROW * em:
+                for other in pieces[m]:
+                    left, right = other.left - piece.left, other.right - piece.right
+                    if min(abs(left), abs(right), abs(left + right)) <= 0.1:
+                        return True
+                m += step
+        return False
+
     columns: list[list[Row]] = []
     for n, cut in enumerate(pieces):
-        table = not all(wide[n]) and (alike(n, n - 1) or alike(n, n + 1))
+        narrow = [piece for piece, too_wide in zip(cut, wide[n], strict=True) if not too_wide]
+        if spaced:
+            table = any(edge_nearby(n, piece) for piece in narrow)
+        else:
+            table = bool(narrow) and (alike(n, n - 1) or alike(n, n + 1))
         joined = [cut[0]]
         for piece, too_wide in zip(cut[1:], wide[n][1:], strict=True):
             if too_wide or table:

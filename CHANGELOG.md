@@ -22,8 +22,8 @@ an output file. In files saved by Word new spaces were drawn as boxes.
 - **Full lines carry words over to the next line.** The glyphs themselves move,
   so bold words, colours and links inside the paragraph survive, and justified
   text stays justified. `reflow_applied` is set. Two lines are joined only when
-  the text shows that they belong together: the points of a list, the articles
-  of an invoice and the rows of a table stay apart.
+  the page shows that they belong together: the points of a list, the dishes of
+  a menu, the articles of an invoice and the rows of a table stay apart.
 - **`reflow_paragraph` comes last.** It sets the paragraph anew in one font and
   one colour, and used to do so for any longer text on a plain page (reportlab,
   Word). It is now used only when words cannot be moved, and only for a

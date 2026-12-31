@@ -28,6 +28,7 @@ from pdf_edit_engine.pagetext import (
     Key,
     Linear,
     NewText,
+    PageOps,
     PageText,
     Run,
     Show,
@@ -355,7 +356,13 @@ class _Edit:
             for one in inst if isinstance(inst, Bundle) else [inst]:
                 self._flat.append(one)
                 self._slots.append(slot)
-        return read_page(self._flat, self._page, self._resolver_cache, self._width_cache)
+        text = read_page(self._flat, self._page, self._resolver_cache, self._width_cache)
+        if isinstance(self._ops, PageOps):
+            if self._ops.first is None:
+                self._ops.first = (text, self._slots)
+            else:
+                text.earlier = (*self._ops.first, self._slots)
+        return text
 
     def _write(self, patch: dict[int, list[Any]]) -> None:
         """Put changed instructions back into their slots."""
@@ -658,6 +665,7 @@ class _Line:
         self._base = matched[0].y
         self._last = max((k[0], k[1] or 0, k[2]) for k in (t.key for t in matched))
         self._matched = {t.key for t in matched}
+        self._replaced = matched
         at, column = text.columns_at(matched[0], self._em)
         columns = text.columns(self._em)[at]
         self._column = columns[column].left  # where its column starts
@@ -774,8 +782,18 @@ class _Line:
         """0 for a line that starts at its place, 1 for one that ends there, 0.5 centred.
 
         Read off the other lines of the page: numbers in a column share their
-        right edge, not their left one. In doubt a line starts at its place.
+        right edge, not their left one. In doubt a line starts at its place, which
+        is on the right in Hebrew and Arabic.
         """
+        letters = [t for t in self._own_glyphs() if not t.blank]
+        from_right = 2 * sum(t.leftwards for t in letters) > len(letters)
+        aligned = self._aligned()
+        return 1.0 if from_right and aligned != 0.5 else aligned
+
+    def _own_glyphs(self) -> list[Token]:
+        return [*self.before, *self._replaced, *self.behind]
+
+    def _aligned(self) -> float:
         tokens = [t for s in self._text.shows.values() if s.upright for t in s.glyphs()]
         page_left, page_right = min(t.x for t in tokens), right_edge(tokens)
         width = self._right - self._left

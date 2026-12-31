@@ -32,7 +32,7 @@ from pdf_edit_engine.models import (
     Paragraph,
     TextMatch,
 )
-from pdf_edit_engine.pagetext import Bundle, expand, text_frame
+from pdf_edit_engine.pagetext import Bundle, PageOps, expand, text_frame
 from pdf_edit_engine.placement import (
     can_carry_over,
     delete_text,
@@ -1379,7 +1379,7 @@ def replace_all(
 
         for page_num in sorted(matches_by_page.keys()):
             page = pdf.pages[page_num]
-            ops = _parse_content_stream(page, context="surgeon.replace_all")
+            ops: _Ops = PageOps(_parse_content_stream(page, context="surgeon.replace_all"))
             resolver = _get_font_resolver(
                 page,
                 matches_by_page[page_num][0].characters[0].font_name,
@@ -1426,7 +1426,7 @@ def replace_all(
                         any_success = True
                         page_reflowed = True
                         # Re-parse ops since reflow wrote to page directly
-                        ops = _parse_content_stream(page, context="surgeon.replace_all")
+                        ops = PageOps(_parse_content_stream(page, context="surgeon.replace_all"))
                         continue
 
                 try:
@@ -1542,7 +1542,7 @@ def batch_replace(
         edit_results: dict[int, list[EditResult]] = defaultdict(list)
         for page_num in sorted(pairs_by_page.keys()):
             page = pdf.pages[page_num]
-            ops = _parse_content_stream(page, context="surgeon.batch_replace")
+            ops: _Ops = PageOps(_parse_content_stream(page, context="surgeon.batch_replace"))
 
             # Sort in reverse operator order
             page_pairs = sorted(
@@ -1605,7 +1605,7 @@ def batch_replace(
                         used_ops_by_page[page_num].update(m.operator_refs)
                         any_success = True
                         page_reflowed = True
-                        ops = _parse_content_stream(page, context="surgeon.batch_replace")
+                        ops = PageOps(_parse_content_stream(page, context="surgeon.batch_replace"))
                         continue
 
                 resolver = _get_font_resolver(page, m.characters[0].font_name, resolver_cache)

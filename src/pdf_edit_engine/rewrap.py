@@ -7,12 +7,14 @@ with its own font, size and colour, instead of setting the paragraph anew, so
 bold words, links and underlines come along.
 
 It would rather do nothing than guess. Two lines belong together only when the
-text says so: the second goes on in small letters, or the lines around it prove
-where the column ends. Lines of about the same length are no proof: the points of
-a list and the articles of an invoice look like that too. And whenever something
-in the paragraph cannot be placed with certainty (a formula, a picture, a link
-that would break in two, no free line below) it returns ``None`` and the edit
-stays on its line.
+text says so: the first reaches an edge that is known (the margin, the next
+column, a frame) and the second goes on in small letters. Lines of about the same
+length are no proof: the points of a list, the dishes of a menu and the cells of a
+table look like that too. Only text that visibly runs on, justified or with a
+sentence that ends inside a line, is trusted to show where its column ends. And
+whenever something in the paragraph cannot be placed with certainty (a formula, a
+picture, a link that would break in two, no free line below, a script written from
+right to left) it returns ``None`` and the edit stays on its line.
 """
 
 from __future__ import annotations
@@ -69,6 +71,7 @@ _TABLE_STEP = 1.7  # lines with text beside them that are further apart are, too
 _MARKER = 3.0  # a bullet or a number stands no further to the left
 
 _SENTENCE_END = frozenset(".!?:")
+_FULL_STOPS = frozenset("\u0964\u3002\uff01\uff1f")  # of scripts without capital letters
 _BULLETS = frozenset(
     "-\u2010\u2011\u2012\u2013\u2014*\u00b7\u2022\u2023\u2043\u25aa\u25ab\u25cf\u25cb\u25e6\u25a0\u25a1\u2713\u2192"
 )
@@ -199,7 +202,7 @@ class _Rewrap:
         self, matched: list[Token], codes: bytes, dry_run: bool
     ) -> tuple[Change, dict[int, list[Any]]] | None:
         rows, leading = self._paragraph(matched)
-        if not rows:
+        if not rows or any(t.leftwards for row in rows for t, _ in row.cells):
             return None
         mine = {t.key for row in rows for t, _ in row.cells}
         if any(t.key not in mine for t in matched):
@@ -297,14 +300,17 @@ class _Rewrap:
                 above = []
             elif wider < -0.15 * self._em:
                 below = []
-        above, below = self._within_cell(mine, above, below)
+        block = [*above[::-1], mine, *below]
+        runs_on = self._is_justified(block) or any(self._ends_sentence_inside(r) for r in block)
+        above, below = self._within_cell(mine, above, below, runs_on)
         block = [*above[::-1], mine, *below]
         joins = [self._goes_on(row) for row in block[1:]]
         full = max(
             (self._right(row.cells) for row, on in zip(block, joins, strict=False) if on),
             default=math.inf,
         )
-        self._limit = min(self._limit, self._column(block, joins))
+        if runs_on:
+            self._limit = min(self._limit, self._column(block, joins))
 
         replaced = {t.key for t in matched}
         flowing = [mine]
@@ -327,6 +333,8 @@ class _Rewrap:
         else:
             leading = self._usual_leading(rows)
         self._justified = self._is_justified(block)
+        if self._justified:
+            self._limit = min(self._limit, self._right(block[0].cells) + EPS)
         return flowing, leading
 
     def _usual_leading(self, rows: list[Row]) -> float:
@@ -343,12 +351,41 @@ class _Rewrap:
         return max(steps, key=lambda step: (steps[step], -step))
 
     def _is_justified(self, block: list[Row]) -> bool:
-        """True when all lines but the last end at the very same place."""
+        """True when all lines but the last end at the very same place, by wider spaces."""
         ends = [self._right(row.cells) for row in block[:-1]]
         if len(ends) < 2 or max(ends) - min(ends) > 0.05 * self._em:
             return False
-        self._limit = min(self._limit, max(ends) + EPS)
-        return True
+        spaces = [self._mean_space(row) for row in block[:-1]]
+        return max(spaces) - min(spaces) > 0.02 * self._em
+
+    def _mean_space(self, row: Row) -> float:
+        """The mean distance between two words of the line."""
+        letters = [t for t, _ in row.cells if not t.blank]
+        gaps = [b.x - a.x - a.width for a, b in pairwise(letters)]
+        gaps = [gap for gap in gaps if gap > _WORD_GAP * self._em]
+        return sum(gaps) / len(gaps) if gaps else 0.0
+
+    def _ends_sentence_inside(self, row: Row) -> bool:
+        """True when a sentence ends in the line and another one starts: running text."""
+        words = self._line_text(row).split()
+        for word, following in pairwise(words):
+            if word[-1] in _FULL_STOPS:
+                return True
+            # Not "R. Kumar", "No. 5" or "St. Mary".
+            whole = word[-1] in ".!?" and len(word) > 3 and word[-4:-1].islower()
+            if whole and following[0].isupper():
+                return True
+        return False
+
+    def _line_text(self, row: Row) -> str:
+        """The line as text, with a space where there is only the distance of one."""
+        text, before = "", row.cells[0][0]
+        for token, show in row.cells:
+            if token.x - before.x - before.width > _WORD_GAP * self._em:
+                text += " "
+            text += self._decode(token, show)
+            before = token
+        return text
 
     def _parted(self, before: Row, row: Row, full: float) -> bool:
         """True when ``row`` does not go on with what ``before`` says.
@@ -357,16 +394,33 @@ class _Rewrap:
         """
         if self._setting_anew and self._goes_on(row):
             return False  # all lines are broken anew, those that ended early as well
-        needs = self._right(before.cells) + self._space + self._first_word(row.cells)[1]
+        end = self._right(before.cells)
+        earlier = self._text.earlier_end(row.cells[0][0], self._em)
+        if earlier is not None:
+            end = min(end, earlier)  # an edit before this one may have filled the line
+        needs = end + self._space + self._first_word(row.cells)[1]
         short = self._right(row.cells) - row.left < _SHORT * (self._limit - row.left)
         sentence_ends = self._last_letter(before.cells) in _SENTENCE_END
         return (
-            needs <= self._limit  # it would have fitted: the line was ended on purpose
+            self._ruled_off(before, row)
+            or needs <= self._limit  # it would have fitted: the line was ended on purpose
             or (short and sentence_ends)  # as likely a line of its own ("Total")
             or self._starts_point(row)
             # A capital letter goes on only where the column is known to end here.
             or (not self._goes_on(row) and needs <= full)
         )
+
+    def _ruled_off(self, before: Row, row: Row) -> bool:
+        """True when a rule or the edge of a box lies between the two lines."""
+        em = self._em
+        left, right = min(before.left, row.left), max(before.right, row.right)
+        for box in self._text.drawn:
+            if box.x0 > left + 0.5 * em or box.x1 < right - 0.5 * em:
+                continue
+            # An underline stands closer to its words than this.
+            if any(row.y + 0.6 * em <= y <= before.y - 0.22 * em for y in (box.y0, box.y1)):
+                return True
+        return False
 
     def _goes_on(self, row: Row) -> bool:
         """True when the line starts in the middle of a sentence: with a small letter."""
@@ -392,12 +446,13 @@ class _Rewrap:
         return False
 
     def _within_cell(
-        self, mine: Row, above: list[Row], below: list[Row]
+        self, mine: Row, above: list[Row], below: list[Row], runs_on: bool
     ) -> tuple[list[Row], list[Row]]:
         """The lines above and below as far as they are in the same cell of a table.
 
         A line of a table has other cells beside it, and only the first line of
-        a cell has. Two columns of text are told from a table by their width.
+        a cell has. Two columns of text are told from a table by their width, and
+        because their text runs on from line to line.
         """
         beside: dict[int, bool] = {}  # line of the block: all text beside it is narrow
         for row in (*above, mine, *below):
@@ -408,7 +463,8 @@ class _Rewrap:
         steps = [a.y - b.y for a, b in ((mine, r) for r in below[:1])]
         steps += [a.y - mine.y for a in above[:1]]
         apart = bool(steps) and min(steps) > _TABLE_STEP * self._em
-        if not beside or (2 * sum(beside.values()) <= len(beside) and not apart):
+        narrow = 2 * sum(beside.values()) > len(beside)
+        if not beside or (runs_on and not narrow and not apart):
             return above, below
         first_below = next((n for n, row in enumerate(below) if id(row) in beside), len(below))
         if id(mine) in beside:
