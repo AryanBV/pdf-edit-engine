@@ -210,6 +210,7 @@ class Show:
     byte_width: int
     clip_right: float
     clip_bottom: float
+    leading: float = 0.0  # line distance the file states, on the page; 0 for none
     tokens: list[Token] = field(default_factory=list)
 
     @property
@@ -444,7 +445,7 @@ def _read_show(
     line = tracker.line_origin()
     state = (
         *(index, x, y, line, linear, size, scaling, char_spacing, word_spacing),
-        *(tracker.font_name, id(widths), clip),
+        *(tracker.font_name, id(widths), clip, tracker.declared_leading),
     )
     if inst.last_read is not None and inst.last_read[0] == state:
         _, show, gone = inst.last_read
@@ -462,6 +463,7 @@ def _read_show(
         byte_width=byte_width,
         clip_right=clip[0],
         clip_bottom=clip[1],
+        leading=abs(tracker.declared_leading * (a * d - b * c)) / math.hypot(a, b),
     )
     visible = size * scaling * math.hypot(a, b) / 1000.0
     gone = 0.0  # text units shown so far
@@ -575,6 +577,7 @@ class Change:
     swap: dict[Key, tuple[bytes, Vec]] = field(default_factory=dict)  # new code, new advance
     drop: set[Key] = field(default_factory=set)
     new: NewText | None = None
+    widow: str = ""  # a short word that now stands alone on the last line
     tight: set[Key] = field(default_factory=set)  # glyphs set tighter, with the new text
     tighter: float = 1.0  # by this factor
 

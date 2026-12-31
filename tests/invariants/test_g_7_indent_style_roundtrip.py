@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pikepdf
 
@@ -51,6 +51,9 @@ from pdf_edit_engine.reflow import (
     _measure_word,
     find_paragraph_for_match,
 )
+
+if TYPE_CHECKING:
+    import pytest
 
 # tests/ is on sys.path via conftest; corpus_builders is a package under it.
 _TESTS_DIR = Path(__file__).resolve().parent.parent
@@ -398,7 +401,7 @@ def test_inv_g_7_indent_no_right_margin_overflow(tmp_path: Path) -> None:
 
 
 def test_inv_g_7_flush_paragraph_no_degradation_and_byte_equivalent(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A genuinely flush paragraph reflows with NO indent_flattened event.
 
@@ -410,7 +413,10 @@ def test_inv_g_7_flush_paragraph_no_degradation_and_byte_equivalent(
 
     Regression guard — fails if E.2 emits ``indent_flattened`` on a genuinely
     flush paragraph (false positive) or perturbs the flush byte stream.
+
+    It reads the stream ``reflow_paragraph`` writes, so that has to write it.
     """
+    monkeypatch.setattr("pdf_edit_engine.surgeon.can_carry_over", lambda *args: False)
     src = tmp_path / "indent_flush.pdf"
     build_indent_styles_pdf(src)
     assert _source_x_starts(src, FLUSH_ANCHOR) == [LEFT_MARGIN, LEFT_MARGIN, LEFT_MARGIN]
